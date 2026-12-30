@@ -60,16 +60,6 @@ const SYNTAX_CHOICES: &[SyntaxThemeChoice] = &[
         label: "森系清新",
         dot: Color32::from_rgb(0x34, 0xD3, 0x99),
     },
-    SyntaxThemeChoice {
-        id: "base16-ocean.dark",
-        label: "Ocean Dark (内置)",
-        dot: Color32::from_rgb(0x65, 0x73, 0x7E),
-    },
-    SyntaxThemeChoice {
-        id: "InspiredGitHub",
-        label: "GitHub Light (内置)",
-        dot: Color32::from_rgb(0x94, 0xA3, 0xB8),
-    },
 ];
 
 #[allow(clippy::too_many_arguments)]
@@ -211,6 +201,14 @@ pub fn show(
                             }
                         });
                     });
+
+                    // Responsive ScrollArea keeps modal comfortably inside any viewport height
+                    egui::ScrollArea::vertical()
+                        .id_salt("litepy_settings_body_scroll")
+                        .max_height((screen.height() - 155.0).max(360.0))
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 7.5;
 
                     // Section Card 1: 外观与配色 (3x2 Theme Cards)
                     section_card(pal).show(ui, |ui| {
@@ -610,6 +608,77 @@ pub fn show(
                             }
                         });
 
+                        ui.add_space(6.0);
+
+                        // Row 3: 运行参数 + 自动加载 .env 开关
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            let (lr, _) =
+                                ui.allocate_exact_size(Vec2::new(label_w, 28.0), Sense::hover());
+                            let lg = ui.fonts(|f| {
+                                f.layout_no_wrap(
+                                    "运行参数".to_string(),
+                                    FontId::proportional(12.0),
+                                    pal.text_primary,
+                                )
+                            });
+                            theme::paint_galley_left_centered(
+                                ui.painter(),
+                                lr.left(),
+                                lr.center().y,
+                                lg,
+                                pal.text_primary,
+                            );
+
+                            let dotenv_area_w = 136.0;
+                            let args_w = (row_w - label_w - dotenv_area_w - gap * 2.0).max(110.0);
+                            egui::Frame::none()
+                                .fill(pal.bg_editor)
+                                .stroke(Stroke::new(1.2_f32, pal.border_strong))
+                                .rounding(Rounding::same(9.0))
+                                .inner_margin(Margin::symmetric(8.0, 0.0))
+                                .show(ui, |ui| {
+                                    ui.set_width(args_w - 18.0);
+                                    ui.set_height(26.0);
+                                    ui.horizontal_centered(|ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut settings.run_args)
+                                                .frame(false)
+                                                .font(egui::TextStyle::Monospace)
+                                                .desired_width(f32::INFINITY)
+                                                .hint_text(
+                                                    RichText::new("如 --port 8000")
+                                                        .color(pal.text_muted),
+                                                ),
+                                        );
+                                    });
+                                });
+
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                paint_q_toggle(ui, &mut settings.load_dotenv, pal)
+                                    .on_hover_text("运行与调试时自动加载项目根目录 .env 文件");
+                                let dg = ui.fonts(|f| {
+                                    f.layout_no_wrap(
+                                        "自动加载 .env".to_string(),
+                                        FontId::proportional(11.5),
+                                        pal.text_secondary,
+                                    )
+                                });
+                                let (dr, _) = ui.allocate_exact_size(
+                                    Vec2::new(dg.size().x.ceil(), 26.0),
+                                    Sense::hover(),
+                                );
+                                theme::paint_galley_left_centered(
+                                    ui.painter(),
+                                    dr.left(),
+                                    dr.center().y,
+                                    dg,
+                                    pal.text_secondary,
+                                );
+                            });
+                        });
+
                         // Optional 1-click Virtualenv quick-switch pill when local .venv/venv differs
                         if let Some(venv_path) = detected_venv {
                             let venv_str = venv_path.display().to_string();
@@ -792,12 +861,12 @@ pub fn show(
                                     pal.accent,
                                 );
 
-                                // Custom-painted Q-style slider (11..=24, step 0.5)
+                                // Custom-painted Q-style slider (10..=28, step 0.5)
                                 paint_q_slider(
                                     ui,
                                     &mut settings.font_size,
-                                    11.0,
-                                    24.0,
+                                    10.0,
+                                    28.0,
                                     0.5,
                                     168.0,
                                     pal,
@@ -973,6 +1042,8 @@ pub fn show(
                             });
                         });
                     });
+
+                        }); // end settings body ScrollArea
 
                     // Footer Row: Cute primary `完成` pill button
                     ui.horizontal(|ui| {
@@ -1253,7 +1324,7 @@ fn paint_theme_card(
 }
 
 /// Custom-painted Q-style rounded pill toggle switch (`42x22`).
-fn paint_q_toggle(ui: &mut egui::Ui, on: &mut bool, pal: &ThemePalette) {
+fn paint_q_toggle(ui: &mut egui::Ui, on: &mut bool, pal: &ThemePalette) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(42.0, 22.0), Sense::click());
     if resp.clicked() {
         *on = !*on;
@@ -1281,6 +1352,7 @@ fn paint_q_toggle(ui: &mut egui::Ui, on: &mut bool, pal: &ThemePalette) {
     };
     ui.painter()
         .circle_filled(Pos2::new(knob_x, rect.center().y), 8.0, Color32::WHITE);
+    resp
 }
 
 /// Custom-painted Q-style pastel slider with smooth rounded track and plump white-rimmed thumb.

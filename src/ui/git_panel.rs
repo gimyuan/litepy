@@ -16,6 +16,8 @@ pub enum GitPanelAction {
     StashPop(Option<String>),
     StashDrop(String),
     SetRemoteUrl { remote_name: String, url: String },
+    CheckoutBranch(String),
+    CreateBranch(String),
     Commit(String),
     StageAll,
     StageFile(String),
@@ -32,6 +34,8 @@ pub struct GitPanelState {
     pub status_banner: Option<(String, bool)>,
     pub editing_remote: bool,
     pub remote_url_input: String,
+    pub branch_menu_open: bool,
+    pub new_branch_input: String,
 }
 
 pub fn show(
@@ -137,7 +141,7 @@ pub fn show(
         return action;
     }
 
-    // Branch summary capsule
+    // Clickable Branch summary capsule (`[🌿 main ▾]`) + ahead/behind badges
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         let branch = if snapshot.branch.is_empty() {
@@ -145,23 +149,48 @@ pub fn show(
         } else {
             snapshot.branch.as_str()
         };
-        egui::Frame::none()
-            .fill(pal.secondary_soft)
-            .rounding(Rounding::same(9.0))
-            .inner_margin(Margin::symmetric(8.0, 2.5))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    let (r, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
-                    icons::paint_icon(ui.painter(), r, Icon::GitBranch, pal.secondary);
-                    ui.label(
-                        RichText::new(branch)
-                            .size(11.5)
-                            .strong()
-                            .color(pal.secondary),
-                    );
-                });
-            });
+        let br_g = ui.fonts(|f| {
+            f.layout_no_wrap(branch.to_string(), FontId::proportional(11.5), pal.secondary)
+        });
+        let br_w = (br_g.size().x + 42.0).ceil();
+        let (br_r, br_resp) = ui.allocate_exact_size(Vec2::new(br_w, 22.0), Sense::click());
+        ui.painter().rect_filled(
+            br_r,
+            Rounding::same(9.0),
+            if state.branch_menu_open || br_resp.hovered() {
+                pal.bg_hover
+            } else {
+                pal.secondary_soft
+            },
+        );
+        if state.branch_menu_open {
+            ui.painter().rect_stroke(
+                br_r,
+                Rounding::same(9.0),
+                Stroke::new(1.1_f32, pal.secondary.gamma_multiply(0.55)),
+            );
+        }
+        let icon_r = Rect::from_center_size(
+            Pos2::new(br_r.left() + 13.0, br_r.center().y),
+            Vec2::splat(12.0),
+        );
+        icons::paint_icon(ui.painter(), icon_r, Icon::GitBranch, pal.secondary);
+        theme::paint_galley_left_centered(
+            ui.painter(),
+            br_r.left() + 23.0,
+            br_r.center().y,
+            br_g,
+            pal.secondary,
+        );
+        let ch_r = Rect::from_center_size(
+            Pos2::new(br_r.right() - 10.0, br_r.center().y),
+            Vec2::splat(9.5),
+        );
+        icons::paint_icon(ui.painter(), ch_r, Icon::ChevronDown, pal.secondary);
+
+        if br_resp.on_hover_text("点击切换或新建本地分支").clicked() {
+            state.branch_menu_open = !state.branch_menu_open;
+        }
 
         if snapshot.ahead > 0 {
             theme::badge(
@@ -188,6 +217,183 @@ pub fn show(
             );
         }
     });
+
+    // Inline Q-style Branch Switcher & Creator sub-card
+    if state.branch_menu_open {
+        ui.add_space(6.0);
+        egui::Frame::none()
+            .fill(pal.bg_rail)
+            .stroke(Stroke::new(1.2_f32, pal.secondary.gamma_multiply(0.45)))
+            .rounding(Rounding::same(11.0))
+            .inner_margin(Margin::same(8.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("分支管理 ({})", snapshot.branches.len()))
+                            .size(11.0)
+                            .strong()
+                            .color(pal.secondary),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if icons::icon_button(
+                            ui,
+                            Vec2::splat(18.0),
+                            Icon::Close,
+                            "关闭分支管理",
+                            false,
+                            pal.text_muted,
+                            pal,
+                        )
+                        .clicked()
+                        {
+                            state.branch_menu_open = false;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+
+                if snapshot.branches.is_empty() {
+                    ui.label(
+                        RichText::new("暂无本地分支")
+                            .size(11.0)
+                            .color(pal.text_muted),
+                    );
+                } else {
+                    ScrollArea::vertical()
+                        .id_salt("git_branch_list_scroll")
+                        .max_height(124.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            for b in &snapshot.branches {
+                                let is_cur = b == &snapshot.branch;
+                                let (rr, r_resp) = ui.allocate_exact_size(
+                                    Vec2::new(ui.available_width(), 24.0),
+                                    if !is_cur && !state.busy {
+                                        Sense::click()
+                                    } else {
+                                        Sense::hover()
+                                    },
+                                );
+                                if is_cur {
+                                    ui.painter().rect_filled(
+                                        rr,
+                                        Rounding::same(7.0),
+                                        pal.secondary_soft,
+                                    );
+                                } else if r_resp.hovered() {
+                                    ui.painter().rect_filled(
+                                        rr,
+                                        Rounding::same(7.0),
+                                        pal.bg_hover,
+                                    );
+                                }
+                                let fg = if is_cur {
+                                    pal.secondary
+                                } else {
+                                    pal.text_primary
+                                };
+                                let g = ui.fonts(|f| {
+                                    f.layout_no_wrap(b.clone(), FontId::monospace(11.0), fg)
+                                });
+                                theme::paint_galley_left_centered(
+                                    ui.painter(),
+                                    rr.left() + 8.0,
+                                    rr.center().y,
+                                    g,
+                                    fg,
+                                );
+                                if is_cur {
+                                    let ck = Pos2::new(rr.right() - 12.0, rr.center().y);
+                                    ui.painter().circle_filled(ck, 6.0, pal.secondary);
+                                    ui.painter().add(egui::Shape::line(
+                                        vec![
+                                            Pos2::new(ck.x - 2.6, ck.y),
+                                            Pos2::new(ck.x - 0.6, ck.y + 2.0),
+                                            Pos2::new(ck.x + 2.8, ck.y - 1.9),
+                                        ],
+                                        Stroke::new(1.4_f32, Color32::WHITE),
+                                    ));
+                                } else if !state.busy && r_resp.clicked() {
+                                    action = Some(GitPanelAction::CheckoutBranch(b.clone()));
+                                    state.branch_menu_open = false;
+                                }
+                            }
+                        });
+                }
+
+                ui.add_space(6.0);
+                // Inline New Branch input + `新建` pill
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    let btn_w = 46.0;
+                    let input_w = (ui.available_width() - btn_w - 5.0).max(80.0);
+                    let edit_resp = egui::Frame::none()
+                        .fill(pal.bg_editor)
+                        .stroke(Stroke::new(1.0_f32, pal.border_strong))
+                        .rounding(Rounding::same(8.0))
+                        .inner_margin(Margin::symmetric(7.0, 0.0))
+                        .show(ui, |ui| {
+                            ui.set_width(input_w - 16.0);
+                            ui.set_height(24.0);
+                            ui.horizontal_centered(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut state.new_branch_input)
+                                        .frame(false)
+                                        .font(egui::TextStyle::Monospace)
+                                        .desired_width(f32::INFINITY)
+                                        .hint_text(
+                                            RichText::new("输入新分支名…")
+                                                .size(11.0)
+                                                .color(pal.text_muted),
+                                        ),
+                                )
+                            })
+                            .inner
+                        })
+                        .inner;
+
+                    let can_create = !state.busy
+                        && !state.new_branch_input.trim().is_empty()
+                        && !state.new_branch_input.trim().contains(' ');
+                    let (cr, c_resp) = ui.allocate_exact_size(
+                        Vec2::new(btn_w, 25.0),
+                        if can_create {
+                            Sense::click()
+                        } else {
+                            Sense::hover()
+                        },
+                    );
+                    let (bg, fg) = if can_create {
+                        (
+                            if c_resp.hovered() {
+                                pal.secondary.gamma_multiply(0.92)
+                            } else {
+                                pal.secondary
+                            },
+                            Color32::WHITE,
+                        )
+                    } else {
+                        (pal.bg_hover, pal.text_muted)
+                    };
+                    ui.painter().rect_filled(cr, Rounding::same(8.0), bg);
+                    let cg = ui.fonts(|f| {
+                        f.layout_no_wrap("新建".to_string(), FontId::proportional(11.0), fg)
+                    });
+                    theme::paint_galley_centered(ui.painter(), cr.center(), cg, fg);
+
+                    let enter = edit_resp.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if can_create && (c_resp.clicked() || enter) {
+                        let name = state.new_branch_input.trim().to_string();
+                        state.new_branch_input.clear();
+                        state.branch_menu_open = false;
+                        action = Some(GitPanelAction::CreateBranch(name));
+                    }
+                });
+            });
+    }
 
     ui.add_space(7.0);
 

@@ -2,13 +2,13 @@ use eframe::egui::{
     self, Align, Align2, Color32, FontId, Id, Margin, Order, Pos2, Rect, RichText, Rounding,
     ScrollArea, Sense, Stroke, Vec2,
 };
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::editor::{normalize_path, EditorState, SyntaxHighlighter};
+use crate::editor::{normalize_path, DocumentTab, EditorState, SyntaxHighlighter};
 use crate::intel::CodeIntel;
-use crate::types::{DebugState, DefinitionLocation, HoverInfo, SymbolKind};
+use crate::types::{CompletionItem, DebugState, DefinitionLocation, HoverInfo, SymbolKind};
 use crate::ui::icons::{self, Icon, MascotMood};
 use crate::ui::theme::{self, ThemePalette};
 
@@ -35,6 +35,17 @@ struct HoverCache {
     info: Option<HoverInfo>,
 }
 
+#[derive(Debug, Clone)]
+struct AutocompletePopup {
+    tab_idx: usize,
+    line: usize,
+    replace_start_col: usize,
+    replace_end_col: usize,
+    items: Vec<CompletionItem>,
+    selected: usize,
+    anchor: Pos2,
+}
+
 #[derive(Default)]
 pub struct CodeViewState {
     pub find_open: bool,
@@ -45,9 +56,12 @@ pub struct CodeViewState {
     pub active_diff: Option<DiffView>,
     pub pending_scroll_to_line: Option<usize>,
     pub pending_cursor_char_idx: Option<usize>,
+    pub pending_focus_editor: bool,
     pub tab_context_menu: Option<(usize, Pos2)>,
     hover_cache: Option<HoverCache>,
     last_hover_card_rect: Option<Rect>,
+    autocomplete: Option<AutocompletePopup>,
+    last_autocomplete_rect: Option<Rect>,
 }
 
 #[derive(Debug, Clone)]
@@ -60,6 +74,7 @@ pub enum CodeViewAction {
     CopyTabPath(usize),
     CloseDiff,
     ToggleBreakpoint { file: PathBuf, line: usize },
+    EditBreakpointCondition { file: PathBuf, line: usize, pos: Pos2 },
     JumpToDefinition(DefinitionLocation),
     BufferEdited { file: Option<PathBuf>, tab_idx: usize },
     SaveActive,
@@ -82,17 +97,36 @@ pub fn show(
 ) -> Vec<CodeViewAction> {
     let mut actions = Vec::new();
 
-    let ctrl_f = ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::F));
+    let ctrl_f =
+        !modals_blocking_hover && ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::F));
     if ctrl_f && state.active_diff.is_none() && editor.active_doc().is_some() {
         state.find_open = true;
         state.focus_find_next_frame = true;
     }
-    if state.find_open && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-        state.find_open = false;
-    }
-    if ui.input(|i| i.key_pressed(egui::Key::Escape) || i.raw_scroll_delta.y.abs() > 0.1) {
-        state.hover_cache = None;
-        state.last_hover_card_rect = None;
+    if !modals_blocking_hover {
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            state.hover_cache = None;
+            state.last_hover_card_rect = None;
+            if state.autocomplete.is_some() {
+                state.autocomplete = None;
+                state.last_autocomplete_rect = None;
+            } else if state.find_open {
+                state.find_open = false;
+            }
+        }
+        if ui.input(|i| i.raw_scroll_delta.y.abs() > 0.1) {
+            state.hover_cache = None;
+            state.last_hover_card_rect = None;
+            let over_ac = ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| {
+                state
+                    .last_autocomplete_rect
+                    .is_some_and(|r| r.expand(4.0).contains(p))
+            });
+            if !over_ac {
+                state.autocomplete = None;
+                state.last_autocomplete_rect = None;
+            }
+        }
     }
 
     if !editor.tabs.is_empty() || state.active_diff.is_some() {
@@ -141,31 +175,237 @@ pub fn show(
         _ => None,
     };
 
-    let breakpoints_set: HashSet<usize> = current_file
+    // Map of line -> optional condition for gutter rendering (gold ring on conditional BPs!)
+    let breakpoints_map: HashMap<usize, Option<String>> = current_file
         .as_deref()
-        .map(|p| editor.breakpoints_for_file(p).into_iter().collect())
+        .map(|p| {
+            editor
+                .breakpoints_detailed_for_file(p)
+                .into_iter()
+                .map(|bp| (bp.line, bp.condition))
+                .collect()
+        })
         .unwrap_or_default();
 
-    let (ctrl_z, ctrl_y, ctrl_s) = ui.input(|i| {
-        let z = i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::Z);
-        let y = (i.modifiers.ctrl && i.key_pressed(egui::Key::Y))
-            || (i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::Z));
-        let s = i.modifiers.ctrl && i.key_pressed(egui::Key::S);
-        (z, y, s)
-    });
+    let doc = &mut editor.tabs[active_idx];
+    let editor_id = Id::new(("litepy_code_editor", active_idx, &doc.title));
+
+    if state.pending_focus_editor {
+        ui.ctx().memory_mut(|m| m.request_focus(editor_id));
+        state.pending_focus_editor = false;
+    }
+
+    let editor_focused = ui.ctx().memory(|m| m.has_focus(editor_id));
+    let can_undo_redo =
+        !modals_blocking_hover && (editor_focused || !ui.ctx().wants_keyboard_input());
+
+    let (ctrl_z, ctrl_y, ctrl_s, ctrl_slash, ctrl_space, shift_tab) = if !modals_blocking_hover {
+        ui.input(|i| {
+            let z = i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::Z);
+            let y = (i.modifiers.ctrl && i.key_pressed(egui::Key::Y))
+                || (i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::Z));
+            let s = i.modifiers.ctrl && i.key_pressed(egui::Key::S);
+            let slash = i.modifiers.ctrl && i.key_pressed(egui::Key::Slash);
+            let space = i.modifiers.ctrl && i.key_pressed(egui::Key::Space);
+            let stab = i.modifiers.shift && i.key_pressed(egui::Key::Tab);
+            (z, y, s, slash, space, stab)
+        })
+    } else {
+        (false, false, false, false, false, false)
+    };
 
     if ctrl_s {
         actions.push(CodeViewAction::SaveActive);
     }
 
-    let doc = &mut editor.tabs[active_idx];
-    if ctrl_z {
-        doc.undo();
-    } else if ctrl_y {
-        doc.redo();
+    if can_undo_redo && ctrl_z {
+        if doc.undo() {
+            state.autocomplete = None;
+            state.last_autocomplete_rect = None;
+            actions.push(CodeViewAction::BufferEdited {
+                file: doc.path.clone(),
+                tab_idx: active_idx,
+            });
+        }
+    } else if can_undo_redo && ctrl_y && doc.redo() {
+        state.autocomplete = None;
+        state.last_autocomplete_rect = None;
+        actions.push(CodeViewAction::BufferEdited {
+            file: doc.path.clone(),
+            tab_idx: active_idx,
+        });
     }
 
-    let editor_id = Id::new(("litepy_code_editor", active_idx, &doc.title));
+    // Apply any pending cursor jump (from Go-to-Line, Find, or clicked completion) before reading selection
+    if let Some(char_idx) = state.pending_cursor_char_idx.take() {
+        if let Some(mut text_state) = egui::TextEdit::load_state(ui.ctx(), editor_id) {
+            let ccursor = egui::text::CCursor::new(char_idx);
+            text_state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::one(ccursor)));
+            text_state.store(ui.ctx(), editor_id);
+        }
+    }
+
+    // Handle active autocomplete keyboard navigation (ArrowUp/ArrowDown/Tab/Enter) before TextEdit
+    let mut accepted_completion: Option<(usize, usize, usize, String)> = None;
+    let mut ac_nav_consumed = false;
+    let mut ac_nav_moved = false;
+    if let Some(ac) = state.autocomplete.as_mut() {
+        let dismiss_nav = ui.input(|i| {
+            i.key_pressed(egui::Key::ArrowLeft)
+                || i.key_pressed(egui::Key::ArrowRight)
+                || i.key_pressed(egui::Key::Home)
+                || i.key_pressed(egui::Key::End)
+                || i.key_pressed(egui::Key::PageUp)
+                || i.key_pressed(egui::Key::PageDown)
+        });
+        if ac.tab_idx != active_idx || modals_blocking_hover || dismiss_nav {
+            state.autocomplete = None;
+            state.last_autocomplete_rect = None;
+        } else if !ac.items.is_empty() {
+            let (ac_up, ac_down, ac_accept) = ui.input_mut(|i| {
+                let up = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp);
+                let down = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown);
+                let tab = i.consume_key(egui::Modifiers::NONE, egui::Key::Tab);
+                let enter = i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+                (up, down, tab || enter)
+            });
+            if ac_up {
+                ac.selected = if ac.selected == 0 {
+                    ac.items.len() - 1
+                } else {
+                    ac.selected - 1
+                };
+                ac_nav_consumed = true;
+                ac_nav_moved = true;
+            } else if ac_down {
+                ac.selected = (ac.selected + 1) % ac.items.len();
+                ac_nav_consumed = true;
+                ac_nav_moved = true;
+            } else if ac_accept {
+                let item = &ac.items[ac.selected];
+                accepted_completion = Some((
+                    ac.line,
+                    ac.replace_start_col,
+                    ac.replace_end_col,
+                    item.insert_text.clone(),
+                ));
+                ac_nav_consumed = true;
+            }
+        }
+    }
+    if let Some((line, start_col, end_col, insert_text)) = accepted_completion {
+        let new_cursor = apply_completion_to_doc(doc, line, start_col, end_col, &insert_text);
+        state.pending_cursor_char_idx = Some(new_cursor);
+        state.autocomplete = None;
+        state.last_autocomplete_rect = None;
+        actions.push(CodeViewAction::BufferEdited {
+            file: doc.path.clone(),
+            tab_idx: active_idx,
+        });
+    }
+
+    // Smart editing shortcuts when editor is focused & no modal/autocomplete consumed the keys
+    if editor_focused && !modals_blocking_hover && !ac_nav_consumed {
+        // Compute selected line & char range from stored TextEdit cursor range
+        let (sel_start_line, sel_end_line, sel_is_multi_line, sel_lo, sel_hi) =
+            if let Some(ts) = egui::TextEdit::load_state(ui.ctx(), editor_id) {
+                if let Some(cr) = ts.cursor.char_range() {
+                    let a = cr.primary.index.min(cr.secondary.index);
+                    let b = cr.primary.index.max(cr.secondary.index);
+                    let (la, _) = char_index_to_line_col(&doc.content, a);
+                    let (lb, _) = char_index_to_line_col(&doc.content, b);
+                    (la, lb, lb > la, a, b)
+                } else {
+                    let idx = doc.char_index_for_line(doc.cursor_line);
+                    (doc.cursor_line, doc.cursor_line, false, idx, idx)
+                }
+            } else {
+                let idx = doc.char_index_for_line(doc.cursor_line);
+                (doc.cursor_line, doc.cursor_line, false, idx, idx)
+            };
+
+        if ctrl_slash {
+            ui.input_mut(|i| {
+                i.consume_key(egui::Modifiers::CTRL, egui::Key::Slash);
+            });
+            doc.toggle_line_comment(sel_start_line, sel_end_line);
+            state.autocomplete = None;
+            state.last_autocomplete_rect = None;
+            actions.push(CodeViewAction::BufferEdited {
+                file: doc.path.clone(),
+                tab_idx: active_idx,
+            });
+        } else if shift_tab {
+            ui.input_mut(|i| {
+                i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab);
+            });
+            doc.indent_lines(sel_start_line, sel_end_line, tab_size.max(2), true);
+            state.autocomplete = None;
+            state.last_autocomplete_rect = None;
+            actions.push(CodeViewAction::BufferEdited {
+                file: doc.path.clone(),
+                tab_idx: active_idx,
+            });
+        } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)) {
+            let step = tab_size.max(2);
+            if sel_is_multi_line {
+                doc.indent_lines(sel_start_line, sel_end_line, step, false);
+            } else {
+                let prev = doc.content.clone();
+                let lo_b = char_to_byte_index(&doc.content, sel_lo);
+                let hi_b = char_to_byte_index(&doc.content, sel_hi);
+                let spaces = " ".repeat(step);
+                doc.content.replace_range(lo_b..hi_b, &spaces);
+                doc.push_undo(prev);
+                state.pending_cursor_char_idx = Some(sel_lo + step);
+            }
+            state.autocomplete = None;
+            state.last_autocomplete_rect = None;
+            actions.push(CodeViewAction::BufferEdited {
+                file: doc.path.clone(),
+                tab_idx: active_idx,
+            });
+        } else if !ctrl_space
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+        {
+            let is_python = doc.extension().eq_ignore_ascii_case("py")
+                || doc.extension().eq_ignore_ascii_case("pyi");
+            let indent_str = DocumentTab::smart_newline_indent(
+                &doc.content,
+                sel_lo,
+                tab_size.max(2),
+                is_python,
+            );
+            let prev = doc.content.clone();
+            let lo_b = char_to_byte_index(&doc.content, sel_lo);
+            let hi_b = char_to_byte_index(&doc.content, sel_hi);
+            doc.content.replace_range(lo_b..hi_b, &indent_str);
+            doc.push_undo(prev);
+            let new_char = sel_lo + indent_str.chars().count();
+            state.pending_cursor_char_idx = Some(new_char);
+            state.autocomplete = None;
+            state.last_autocomplete_rect = None;
+            actions.push(CodeViewAction::BufferEdited {
+                file: doc.path.clone(),
+                tab_idx: active_idx,
+            });
+        }
+    }
+
+    // Track single typed character for auto-pair & autocomplete trigger
+    let typed_single_char: Option<char> = if editor_focused && !modals_blocking_hover {
+        ui.input(|i| {
+            i.events.iter().find_map(|ev| match ev {
+                egui::Event::Text(t) if t.chars().count() == 1 => t.chars().next(),
+                _ => None,
+            })
+        })
+    } else {
+        None
+    };
+
     if let Some(char_idx) = state.pending_cursor_char_idx.take() {
         if let Some(mut text_state) = egui::TextEdit::load_state(ui.ctx(), editor_id) {
             let ccursor = egui::text::CCursor::new(char_idx);
@@ -259,13 +499,20 @@ pub fn show(
 
                             let bp_center =
                                 Pos2::new(gutter_rect.left() + 12.0, y + row_height * 0.5);
-                            if breakpoints_set.contains(&line_num) {
+                            if let Some(cond_opt) = breakpoints_map.get(&line_num) {
                                 icons::paint_breakpoint_gem(
                                     &painter,
                                     bp_center,
                                     4.6,
                                     pal.breakpoint_red,
                                 );
+                                if cond_opt.as_deref().is_some_and(|c| !c.trim().is_empty()) {
+                                    painter.circle_stroke(
+                                        bp_center,
+                                        6.4,
+                                        Stroke::new(1.5_f32, pal.warning),
+                                    );
+                                }
                             } else if hover_line == Some(line_num) && current_file.is_some() {
                                 painter.circle_filled(
                                     bp_center,
@@ -302,7 +549,20 @@ pub fn show(
                             );
                         }
 
-                        if gutter_resp.clicked() {
+                        if gutter_resp.secondary_clicked() {
+                            if let Some(pos) = gutter_resp.interact_pointer_pos() {
+                                let rel_y = (pos.y - (gutter_rect.top() + top_margin)).max(0.0);
+                                let clicked_line =
+                                    ((rel_y / row_height).floor() as usize + 1).clamp(1, line_count);
+                                if let Some(file) = &current_file {
+                                    actions.push(CodeViewAction::EditBreakpointCondition {
+                                        file: file.clone(),
+                                        line: clicked_line,
+                                        pos,
+                                    });
+                                }
+                            }
+                        } else if gutter_resp.clicked() {
                             if let Some(pos) = gutter_resp.interact_pointer_pos() {
                                 let rel_y = (pos.y - (gutter_rect.top() + top_margin)).max(0.0);
                                 let clicked_line =
@@ -383,8 +643,29 @@ pub fn show(
 
                                 if output.response.changed() {
                                     state.hover_cache = None;
+                                    let mut auto_paired = false;
+                                    if let (Some(ch), Some(cr)) =
+                                        (typed_single_char, output.cursor_range)
+                                    {
+                                        if let Some(close_ch) = DocumentTab::auto_pair_closing(ch) {
+                                            let idx = cr.primary.ccursor.index;
+                                            let byte_pos = char_to_byte_index(&doc.content, idx);
+                                            let next_ch = doc.content[byte_pos..].chars().next();
+                                            let should_pair = next_ch.is_none_or(|n| {
+                                                n.is_whitespace()
+                                                    || matches!(n, ')' | ']' | '}' | ',' | ':' | ';')
+                                            });
+                                            if should_pair {
+                                                doc.content.insert(byte_pos, close_ch);
+                                                state.pending_cursor_char_idx = Some(idx);
+                                                auto_paired = true;
+                                            }
+                                        }
+                                    }
+
                                     if let Some(prev) = pre_edit_snapshot {
-                                        if tab_size > 0
+                                        if !auto_paired
+                                            && tab_size > 0
                                             && doc.content.contains('\t')
                                             && !prev.contains('\t')
                                         {
@@ -399,6 +680,96 @@ pub fn show(
                                         file: doc.path.clone(),
                                         tab_idx: active_idx,
                                     });
+
+                                    // Auto-trigger autocomplete on '.' or identifier prefix >= 2 chars (or backspace while open)
+                                    if let Some(cr) = output.cursor_range {
+                                        let c_idx = cr.primary.ccursor.index;
+                                        let (cl, cc) = char_index_to_line_col(&doc.content, c_idx);
+                                        let trigger = typed_single_char == Some('.')
+                                            || typed_single_char
+                                                .is_some_and(|c| c.is_alphanumeric() || c == '_')
+                                            || (state.autocomplete.is_some()
+                                                && ui.input(|i| {
+                                                    i.key_pressed(egui::Key::Backspace)
+                                                }));
+                                        if trigger {
+                                            let prev_is_dot = c_idx > 0
+                                                && doc.content[..char_to_byte_index(
+                                                    &doc.content,
+                                                    c_idx,
+                                                )]
+                                                    .ends_with('.');
+                                            if let Some((rs, re, items)) = intel.complete(
+                                                doc.path.as_deref(),
+                                                &doc.content,
+                                                cl,
+                                                cc,
+                                            ) {
+                                                let prefix_len = re.saturating_sub(rs);
+                                                if !items.is_empty()
+                                                    && (typed_single_char == Some('.')
+                                                        || prev_is_dot
+                                                        || prefix_len >= 2)
+                                                {
+                                                    let caret_rect = output
+                                                        .galley
+                                                        .pos_from_ccursor(cr.primary.ccursor);
+                                                    let anchor = Pos2::new(
+                                                        output.galley_pos.x + caret_rect.min.x,
+                                                        output.galley_pos.y + caret_rect.max.y + 4.0,
+                                                    );
+                                                    state.autocomplete = Some(AutocompletePopup {
+                                                        tab_idx: active_idx,
+                                                        line: cl,
+                                                        replace_start_col: rs,
+                                                        replace_end_col: re,
+                                                        items,
+                                                        selected: 0,
+                                                        anchor,
+                                                    });
+                                                } else {
+                                                    state.autocomplete = None;
+                                                    state.last_autocomplete_rect = None;
+                                                }
+                                            } else {
+                                                state.autocomplete = None;
+                                                state.last_autocomplete_rect = None;
+                                            }
+                                        } else {
+                                            state.autocomplete = None;
+                                            state.last_autocomplete_rect = None;
+                                        }
+                                    }
+                                } else if ctrl_space && output.response.has_focus() {
+                                    if let Some(cr) = output.cursor_range {
+                                        let c_idx = cr.primary.ccursor.index;
+                                        let (cl, cc) = char_index_to_line_col(&doc.content, c_idx);
+                                        if let Some((rs, re, items)) = intel.complete(
+                                            doc.path.as_deref(),
+                                            &doc.content,
+                                            cl,
+                                            cc,
+                                        ) {
+                                            if !items.is_empty() {
+                                                let caret_rect = output
+                                                    .galley
+                                                    .pos_from_ccursor(cr.primary.ccursor);
+                                                let anchor = Pos2::new(
+                                                    output.galley_pos.x + caret_rect.min.x,
+                                                    output.galley_pos.y + caret_rect.max.y + 4.0,
+                                                );
+                                                state.autocomplete = Some(AutocompletePopup {
+                                                    tab_idx: active_idx,
+                                                    line: cl,
+                                                    replace_start_col: rs,
+                                                    replace_end_col: re,
+                                                    items,
+                                                    selected: 0,
+                                                    anchor,
+                                                });
+                                            }
+                                        }
+                                    }
                                 }
 
                                 if let Some(cr) = output.cursor_range {
@@ -408,7 +779,10 @@ pub fn show(
                                 // Ctrl+Click Go-to-Definition & Hover Tooltip resolution
                                 let hover_blocked = modals_blocking_hover
                                     || state.tab_context_menu.is_some()
-                                    || ui.input(|i| i.pointer.any_down() && !i.pointer.primary_clicked());
+                                    || state.autocomplete.is_some()
+                                    || ui.input(|i| {
+                                        i.pointer.any_down() && !i.pointer.primary_clicked()
+                                    });
 
                                 if hover_blocked {
                                     state.hover_cache = None;
@@ -569,7 +943,45 @@ pub fn show(
                 });
         });
 
-    if let Some((info, anchor)) = hover_to_render {
+    // Render Autocomplete popup if active (takes priority over hover card)
+    if let Some(ac) = state.autocomplete.clone() {
+        if ac.tab_idx == active_idx && !modals_blocking_hover {
+            let (clicked_idx, pop_rect) =
+                show_autocomplete_popup(ui.ctx(), &ac, ac_nav_moved, pal);
+            state.last_autocomplete_rect = Some(pop_rect);
+            if let Some(clicked_idx) = clicked_idx {
+                if let Some(item) = ac.items.get(clicked_idx) {
+                    let doc = &mut editor.tabs[active_idx];
+                    let new_cursor = apply_completion_to_doc(
+                        doc,
+                        ac.line,
+                        ac.replace_start_col,
+                        ac.replace_end_col,
+                        &item.insert_text,
+                    );
+                    state.pending_cursor_char_idx = Some(new_cursor);
+                    state.pending_focus_editor = true;
+                    actions.push(CodeViewAction::BufferEdited {
+                        file: doc.path.clone(),
+                        tab_idx: active_idx,
+                    });
+                }
+                state.autocomplete = None;
+                state.last_autocomplete_rect = None;
+            } else if ui.ctx().input(|i| i.pointer.any_pressed()) {
+                if let Some(pos) = ui.ctx().input(|i| i.pointer.interact_pos()) {
+                    if !pop_rect.contains(pos) {
+                        state.autocomplete = None;
+                        state.last_autocomplete_rect = None;
+                    }
+                }
+            }
+        } else {
+            state.autocomplete = None;
+            state.last_autocomplete_rect = None;
+        }
+    } else if let Some((info, anchor)) = hover_to_render {
+        state.last_autocomplete_rect = None;
         state.last_hover_card_rect = Some(show_hover_tooltip_card(
             ui.ctx(),
             &info,
@@ -578,10 +990,185 @@ pub fn show(
             pal,
         ));
     } else {
+        state.last_autocomplete_rect = None;
         state.last_hover_card_rect = None;
     }
 
     actions
+}
+
+fn char_to_byte_index(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map(|(b, _)| b)
+        .unwrap_or(s.len())
+}
+
+fn apply_completion_to_doc(
+    doc: &mut DocumentTab,
+    line_1based: usize,
+    start_col: usize,
+    end_col: usize,
+    insert_text: &str,
+) -> usize {
+    let line_start = doc.char_index_for_line(line_1based);
+    let replace_start_char = line_start + start_col;
+    let replace_end_char = line_start + end_col;
+    let start_b = char_to_byte_index(&doc.content, replace_start_char);
+    let end_b = char_to_byte_index(&doc.content, replace_end_char);
+    let prev = doc.content.clone();
+    doc.content.replace_range(start_b..end_b, insert_text);
+    doc.push_undo(prev);
+    replace_start_char + insert_text.chars().count()
+}
+
+fn show_autocomplete_popup(
+    ctx: &egui::Context,
+    ac: &AutocompletePopup,
+    scroll_selected_into_view: bool,
+    pal: &ThemePalette,
+) -> (Option<usize>, Rect) {
+    if ac.items.is_empty() {
+        return (None, Rect::NOTHING);
+    }
+    let screen = ctx.screen_rect();
+    let pop_w = 310.0_f32.min(screen.width() - 24.0);
+    let visible_rows = ac.items.len().min(8);
+    let pop_h = (visible_rows as f32) * 26.0 + 16.0;
+    let x = ac
+        .anchor
+        .x
+        .clamp(12.0, (screen.right() - pop_w - 12.0).max(12.0));
+    let y = if ac.anchor.y + pop_h <= screen.bottom() - 12.0 {
+        ac.anchor.y
+    } else {
+        (ac.anchor.y - pop_h - 24.0).max(12.0)
+    };
+
+    let mut clicked_idx = None;
+
+    let area_resp = egui::Area::new(Id::new("litepy_autocomplete_popup"))
+        .order(Order::Tooltip)
+        .fixed_pos(Pos2::new(x, y))
+        .show(ctx, |ui| {
+            egui::Frame::none()
+                .fill(pal.bg_panel)
+                .stroke(Stroke::new(1.5_f32, pal.border_strong))
+                .rounding(Rounding::same(12.0))
+                .shadow(egui::Shadow {
+                    offset: egui::vec2(0.0, 8.0),
+                    blur: 20.0,
+                    spread: 0.0,
+                    color: Color32::from_black_alpha(if pal.is_dark { 130 } else { 38 }),
+                })
+                .inner_margin(Margin::same(6.0))
+                .show(ui, |ui| {
+                    ui.set_width(pop_w - 12.0);
+                    ScrollArea::vertical()
+                        .id_salt("autocomplete_items_scroll")
+                        .max_height(212.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            for (idx, item) in ac.items.iter().enumerate() {
+                                let selected = idx == ac.selected;
+                                let (rr, r_resp) = ui.allocate_exact_size(
+                                    Vec2::new(ui.available_width(), 24.0),
+                                    Sense::click(),
+                                );
+                                if selected {
+                                    ui.painter().rect_filled(
+                                        rr,
+                                        Rounding::same(7.0),
+                                        pal.accent_soft,
+                                    );
+                                } else if r_resp.hovered() {
+                                    ui.painter().rect_filled(
+                                        rr,
+                                        Rounding::same(7.0),
+                                        pal.bg_hover,
+                                    );
+                                }
+
+                                let (k_fg, k_bg) = symbol_kind_colors(item.kind, pal);
+                                let badge_g = ui.fonts(|f| {
+                                    f.layout_no_wrap(
+                                        item.kind.badge().to_string(),
+                                        FontId::monospace(9.5),
+                                        k_fg,
+                                    )
+                                });
+                                let bw = (badge_g.size().x + 8.0).clamp(28.0, 48.0);
+                                let br = Rect::from_center_size(
+                                    Pos2::new(rr.left() + 4.0 + bw * 0.5, rr.center().y),
+                                    Vec2::new(bw, 17.0),
+                                );
+                                ui.painter()
+                                    .rect_filled(br, Rounding::same(5.0), k_bg);
+                                theme::paint_galley_centered(
+                                    ui.painter(),
+                                    br.center(),
+                                    badge_g,
+                                    k_fg,
+                                );
+
+                                let lbl_fg = if selected {
+                                    pal.accent
+                                } else {
+                                    pal.text_primary
+                                };
+                                let lbl_g = ui.fonts(|f| {
+                                    f.layout_no_wrap(
+                                        item.label.clone(),
+                                        FontId::monospace(11.5),
+                                        lbl_fg,
+                                    )
+                                });
+                                let lbl_x = br.right() + 7.0;
+                                let lbl_w = lbl_g.size().x;
+                                theme::paint_galley_left_centered(
+                                    ui.painter(),
+                                    lbl_x,
+                                    rr.center().y,
+                                    lbl_g,
+                                    lbl_fg,
+                                );
+
+                                if !item.detail.is_empty() && lbl_x + lbl_w + 16.0 < rr.right() - 6.0
+                                {
+                                    let det_x = lbl_x + lbl_w + 8.0;
+                                    let det_g = ui.fonts(|f| {
+                                        f.layout_no_wrap(
+                                            item.detail.clone(),
+                                            FontId::proportional(10.5),
+                                            pal.text_muted,
+                                        )
+                                    });
+                                    let clip = Rect::from_min_max(
+                                        Pos2::new(det_x, rr.top()),
+                                        Pos2::new(rr.right() - 6.0, rr.bottom()),
+                                    );
+                                    theme::paint_galley_left_centered(
+                                        &ui.painter().with_clip_rect(clip),
+                                        det_x,
+                                        rr.center().y,
+                                        det_g,
+                                        pal.text_muted,
+                                    );
+                                }
+
+                                if selected && scroll_selected_into_view {
+                                    r_resp.scroll_to_me(None);
+                                }
+                                if r_resp.clicked() {
+                                    clicked_idx = Some(idx);
+                                }
+                            }
+                        });
+                });
+        });
+
+    (clicked_idx, area_resp.response.rect)
 }
 
 fn char_index_to_line_col(content: &str, char_index: usize) -> (usize, usize) {
@@ -1517,11 +2104,14 @@ fn show_welcome(ui: &mut egui::Ui, pal: &ThemePalette, actions: &mut Vec<CodeVie
                             .num_columns(2)
                             .spacing(Vec2::new(28.0, 8.0))
                             .show(ui, |ui| {
-                                shortcut_item(ui, "Ctrl+S", "保存文件", pal.accent, pal.accent_soft, pal);
+                                shortcut_item(ui, "Ctrl+P", "快速打开", pal.accent, pal.accent_soft, pal);
                                 shortcut_item(ui, "F5", "调试 / 继续", pal.success, pal.success_soft, pal);
                                 ui.end_row();
                                 shortcut_item(ui, "Ctrl+F", "页内查找", pal.cyan, pal.cyan_soft, pal);
                                 shortcut_item(ui, "F10 / F11", "单步跳过 / 步入", pal.secondary, pal.secondary_soft, pal);
+                                ui.end_row();
+                                shortcut_item(ui, "Ctrl+G", "跳转行号", pal.warning, pal.folder_soft, pal);
+                                shortcut_item(ui, "Ctrl+S", "保存文件", pal.accent, pal.accent_soft, pal);
                                 ui.end_row();
                             });
                     });

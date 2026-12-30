@@ -1,6 +1,6 @@
 use eframe::egui::{
-    self, Align2, Color32, FontId, Margin, Pos2, Rect, RichText, Rounding, ScrollArea, Sense,
-    Stroke, Vec2,
+    self, Align2, Color32, FontId, Id, Margin, Order, Pos2, Rect, RichText, Rounding, ScrollArea,
+    Sense, Stroke, Vec2,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -20,12 +20,25 @@ pub enum SidebarTab {
 }
 
 #[derive(Debug, Clone)]
+pub struct FileContextTarget {
+    pub path: PathBuf,
+    pub is_dir: bool,
+    pub is_root: bool,
+    pub pos: Pos2,
+}
+
+#[derive(Debug, Clone)]
 pub enum SidebarAction {
     OpenFolder,
     RefreshTree,
     ExpandDir(PathBuf),
     OpenFile(PathBuf),
     OpenFileAtLine { path: PathBuf, line: usize },
+    RequestCreateFile { parent_dir: PathBuf },
+    RequestCreateFolder { parent_dir: PathBuf },
+    RequestRename { path: PathBuf },
+    RequestDelete { path: PathBuf, is_dir: bool },
+    RevealInExplorer { path: PathBuf, is_dir: bool },
     RunSearch { query: String, case_sensitive: bool },
     Git(GitPanelAction),
 }
@@ -34,6 +47,7 @@ pub struct SidebarState {
     pub visible: bool,
     pub active_tab: SidebarTab,
     pub expanded_dirs: HashSet<PathBuf>,
+    pub file_context_menu: Option<FileContextTarget>,
     pub search_query: String,
     pub search_case_sensitive: bool,
     pub search_results: Vec<SearchMatch>,
@@ -47,6 +61,7 @@ impl Default for SidebarState {
             visible: true,
             active_tab: SidebarTab::Files,
             expanded_dirs: HashSet::new(),
+            file_context_menu: None,
             search_query: String::new(),
             search_case_sensitive: false,
             search_results: Vec::new(),
@@ -322,18 +337,37 @@ fn show_files_tab(
         return action;
     };
 
-    // Project root name bar with warm golden folder icon
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        let (r, _) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
-        icons::paint_icon(ui.painter(), r, Icon::FolderOpen, pal.folder);
-        ui.label(
-            RichText::new(&ws.tree.name)
-                .size(12.5)
-                .strong()
-                .color(pal.text_primary),
-        );
-    });
+    // Project root name bar with warm golden folder icon (right-clickable!)
+    let root_row_w = ui.available_width();
+    let (root_r, root_resp) = ui.allocate_exact_size(Vec2::new(root_row_w, 26.0), Sense::click());
+    if root_resp.hovered() {
+        ui.painter()
+            .rect_filled(root_r, Rounding::same(7.0), pal.bg_hover);
+    }
+    let root_icon = Rect::from_center_size(
+        Pos2::new(root_r.left() + 11.0, root_r.center().y),
+        Vec2::splat(15.0),
+    );
+    icons::paint_icon(ui.painter(), root_icon, Icon::FolderOpen, pal.folder);
+    paint_clipped_label(
+        ui,
+        &ws.tree.name,
+        root_r.left() + 24.0,
+        root_r,
+        FontId::proportional(12.5),
+        pal.text_primary,
+    );
+    if root_resp.secondary_clicked() {
+        let pos = root_resp
+            .interact_pointer_pos()
+            .unwrap_or_else(|| root_r.left_bottom());
+        state.file_context_menu = Some(FileContextTarget {
+            path: ws.root().to_path_buf(),
+            is_dir: true,
+            is_root: true,
+            pos,
+        });
+    }
     ui.add_space(4.0);
 
     ScrollArea::vertical()
@@ -347,6 +381,12 @@ fn show_files_tab(
                 }
             }
         });
+
+    if state.file_context_menu.is_some() {
+        if let Some(ctx_action) = show_file_context_menu(ui.ctx(), state, pal) {
+            action = Some(ctx_action);
+        }
+    }
 
     action
 }
@@ -422,7 +462,18 @@ fn render_tree_node(
             pal.text_primary,
         );
 
-        if resp.clicked() {
+        if resp.secondary_clicked() {
+            let pos = resp
+                .interact_pointer_pos()
+                .unwrap_or_else(|| rect.left_bottom());
+            state.file_context_menu = Some(FileContextTarget {
+                path: node.path.clone(),
+                is_dir: true,
+                is_root: false,
+                pos,
+            });
+        } else if resp.clicked() {
+            state.file_context_menu = None;
             if is_open {
                 state.expanded_dirs.remove(&node.path);
             } else {
@@ -465,12 +516,160 @@ fn render_tree_node(
             },
         );
 
-        if resp.clicked() {
+        if resp.secondary_clicked() {
+            let pos = resp
+                .interact_pointer_pos()
+                .unwrap_or_else(|| rect.left_bottom());
+            state.file_context_menu = Some(FileContextTarget {
+                path: node.path.clone(),
+                is_dir: false,
+                is_root: false,
+                pos,
+            });
+        } else if resp.clicked() {
+            state.file_context_menu = None;
             action = Some(SidebarAction::OpenFile(node.path.clone()));
         }
     }
 
     action
+}
+
+fn show_file_context_menu(
+    ctx: &egui::Context,
+    state: &mut SidebarState,
+    pal: &ThemePalette,
+) -> Option<SidebarAction> {
+    let target = state.file_context_menu.clone()?;
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        state.file_context_menu = None;
+        return None;
+    }
+
+    let parent_dir = if target.is_dir {
+        target.path.clone()
+    } else {
+        target
+            .path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| target.path.clone())
+    };
+
+    let menu_w = 194.0;
+    let menu_h = if target.is_root { 126.0 } else { 188.0 };
+    let screen = ctx.screen_rect();
+    let x = target
+        .pos
+        .x
+        .clamp(8.0, (screen.right() - menu_w - 8.0).max(8.0));
+    let y = target
+        .pos
+        .y
+        .clamp(8.0, (screen.bottom() - menu_h - 8.0).max(8.0));
+
+    let mut chosen: Option<SidebarAction> = None;
+
+    let area_resp = egui::Area::new(Id::new("litepy_file_tree_context_menu"))
+        .order(Order::Foreground)
+        .fixed_pos(Pos2::new(x, y))
+        .show(ctx, |ui| {
+            egui::Frame::none()
+                .fill(pal.bg_panel)
+                .stroke(Stroke::new(1.5_f32, pal.border_strong))
+                .rounding(Rounding::same(14.0))
+                .shadow(egui::Shadow {
+                    offset: egui::vec2(0.0, 8.0),
+                    blur: 22.0,
+                    spread: 0.0,
+                    color: Color32::from_black_alpha(if pal.is_dark { 125 } else { 38 }),
+                })
+                .inner_margin(Margin::same(6.0))
+                .show(ui, |ui| {
+                    ui.set_width(menu_w - 12.0);
+                    ui.spacing_mut().item_spacing.y = 2.0;
+
+                    if paint_menu_row(ui, "新建文件", false, pal) {
+                        chosen = Some(SidebarAction::RequestCreateFile {
+                            parent_dir: parent_dir.clone(),
+                        });
+                    }
+                    if paint_menu_row(ui, "新建文件夹", false, pal) {
+                        chosen = Some(SidebarAction::RequestCreateFolder {
+                            parent_dir: parent_dir.clone(),
+                        });
+                    }
+                    if !target.is_root {
+                        if paint_menu_row(ui, "重命名", false, pal) {
+                            chosen = Some(SidebarAction::RequestRename {
+                                path: target.path.clone(),
+                            });
+                        }
+                        if paint_menu_row(ui, "删除", true, pal) {
+                            chosen = Some(SidebarAction::RequestDelete {
+                                path: target.path.clone(),
+                                is_dir: target.is_dir,
+                            });
+                        }
+                    }
+
+                    ui.add_space(3.0);
+                    let (div_r, _) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width(), 1.0),
+                        Sense::hover(),
+                    );
+                    ui.painter().rect_filled(div_r, Rounding::ZERO, pal.border);
+                    ui.add_space(3.0);
+
+                    if paint_menu_row(ui, "在资源管理器中打开", false, pal) {
+                        chosen = Some(SidebarAction::RevealInExplorer {
+                            path: target.path.clone(),
+                            is_dir: target.is_dir,
+                        });
+                    }
+                });
+        });
+
+    if chosen.is_some() {
+        state.file_context_menu = None;
+        return chosen;
+    }
+
+    if ctx.input(|i| i.pointer.any_pressed()) {
+        if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+            if !area_resp.response.rect.contains(pos) {
+                state.file_context_menu = None;
+            }
+        }
+    }
+
+    None
+}
+
+fn paint_menu_row(ui: &mut egui::Ui, label: &str, is_danger: bool, pal: &ThemePalette) -> bool {
+    let w = ui.available_width();
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(
+            r,
+            Rounding::same(8.0),
+            if is_danger {
+                pal.diff_del_bg
+            } else {
+                pal.bg_hover
+            },
+        );
+    }
+    let fg = if is_danger {
+        pal.danger
+    } else if resp.hovered() {
+        pal.accent
+    } else {
+        pal.text_primary
+    };
+    let g = ui.fonts(|f| f.layout_no_wrap(label.to_string(), FontId::proportional(12.0), fg));
+    theme::paint_galley_left_centered(ui.painter(), r.left() + 10.0, r.center().y, g, fg);
+    resp.clicked()
 }
 
 fn paint_clipped_label(

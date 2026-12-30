@@ -29,6 +29,8 @@ pub struct AppSettings {
     pub git_path: String,
     pub font_size: f32,
     pub tab_size: usize,
+    pub run_args: String,
+    pub load_dotenv: bool,
 }
 
 impl Default for AppSettings {
@@ -38,6 +40,8 @@ impl Default for AppSettings {
             git_path: detect_default_git(),
             font_size: 14.0,
             tab_size: 4,
+            run_args: String::new(),
+            load_dotenv: true,
         }
     }
 }
@@ -273,6 +277,7 @@ pub struct GitRepoSnapshot {
     pub is_repo: bool,
     pub root: Option<PathBuf>,
     pub branch: String,
+    pub branches: Vec<String>,
     pub ahead: usize,
     pub behind: usize,
     pub remote_name: String,
@@ -344,6 +349,14 @@ pub struct HoverInfo {
     pub docs: Option<String>,
     pub location: Option<DefinitionLocation>,
     pub source_label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletionItem {
+    pub label: String,
+    pub kind: SymbolKind,
+    pub detail: String,
+    pub insert_text: String,
 }
 
 /// Returns the current process resident memory usage in megabytes (MiB).

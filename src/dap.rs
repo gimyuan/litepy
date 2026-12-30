@@ -99,6 +99,135 @@ pub fn detect_workspace_python(workspace_root: &Path) -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
+/// Split a raw CLI argument string into individual tokens, respecting single and double quotes
+/// as well as backslash-escaped quotes inside double-quoted strings.
+pub fn split_run_args(raw: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut has_token = false;
+    let mut chars = raw.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                current.push(ch);
+            }
+        } else if in_double {
+            if ch == '"' {
+                in_double = false;
+            } else if ch == '\\' {
+                if let Some(&next) = chars.peek() {
+                    if next == '"' || next == '\\' {
+                        chars.next();
+                        current.push(next);
+                    } else {
+                        current.push(ch);
+                    }
+                } else {
+                    current.push(ch);
+                }
+            } else {
+                current.push(ch);
+            }
+        } else if ch.is_whitespace() {
+            if has_token {
+                args.push(std::mem::take(&mut current));
+                has_token = false;
+            }
+        } else if ch == '\'' {
+            in_single = true;
+            has_token = true;
+        } else if ch == '"' {
+            in_double = true;
+            has_token = true;
+        } else {
+            current.push(ch);
+            has_token = true;
+        }
+    }
+
+    if has_token {
+        args.push(current);
+    }
+    args
+}
+
+/// Parse a `.env` file into `(KEY, VALUE)` pairs.
+/// Supports `KEY=VALUE`, `export KEY=VALUE`, single/double quoted values, inline comments on
+/// unquoted values, and skips blank lines & `#` comments. Returns empty `Vec` if file does not exist.
+pub fn parse_dotenv_file(path: &Path) -> Vec<(String, String)> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut pairs = Vec::new();
+    for raw_line in raw.lines() {
+        let mut line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("export ") {
+            line = rest.trim_start();
+        }
+        let Some((key_raw, val_raw)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key_raw.trim();
+        if key.is_empty()
+            || !key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            continue;
+        }
+        let val_trimmed = val_raw.trim();
+        let value = if val_trimmed.len() >= 2
+            && val_trimmed.starts_with('"')
+            && val_trimmed.ends_with('"')
+        {
+            let inner = &val_trimmed[1..val_trimmed.len() - 1];
+            inner
+                .replace("\\n", "\n")
+                .replace("\\r", "\r")
+                .replace("\\t", "\t")
+                .replace("\\\"", "\"")
+                .replace("\\\\", "\\")
+        } else if val_trimmed.len() >= 2
+            && val_trimmed.starts_with('\'')
+            && val_trimmed.ends_with('\'')
+        {
+            val_trimmed[1..val_trimmed.len() - 1].to_string()
+        } else {
+            // Strip inline `# comment` when preceded by whitespace on unquoted values
+            match val_trimmed.find(" #") {
+                Some(idx) => val_trimmed[..idx].trim_end().to_string(),
+                None => val_trimmed.to_string(),
+            }
+        };
+        pairs.push((key.to_string(), value));
+    }
+    pairs
+}
+
+fn load_dotenv_for_run(cwd: &Path, script: &Path) -> Vec<(String, String)> {
+    let cwd_env = cwd.join(".env");
+    if cwd_env.is_file() {
+        return parse_dotenv_file(&cwd_env);
+    }
+    if let Some(parent) = script.parent() {
+        if parent != cwd {
+            let script_env = parent.join(".env");
+            if script_env.is_file() {
+                return parse_dotenv_file(&script_env);
+            }
+        }
+    }
+    Vec::new()
+}
+
 /// Encode a JSON value into a DAP wire message (`Content-Length: N\r\n\r\n<json>`).
 pub fn encode_dap_message(payload: &Value) -> Result<Vec<u8>, String> {
     let body = serde_json::to_vec(payload)
@@ -208,6 +337,8 @@ struct LaunchConfig {
     cwd: String,
     pythonpath: String,
     stop_on_entry: bool,
+    args: Vec<String>,
+    dotenv_vars: Vec<(String, String)>,
 }
 
 /// Shared state between `DebugSession` (caller thread) and the background DAP reader thread.
@@ -323,6 +454,8 @@ impl DebugSession {
         cwd: &Path,
         breakpoints: &[Breakpoint],
         stop_on_entry: bool,
+        args: &[String],
+        load_dotenv: bool,
     ) -> Result<(Self, mpsc::Receiver<DebugEvent>), String> {
         let python_bin = if python_path.trim().is_empty() {
             "python"
@@ -386,12 +519,20 @@ impl DebugSession {
             initial_breakpoints: Mutex::new(grouped_bps),
         });
 
+        let dotenv_vars = if load_dotenv {
+            load_dotenv_for_run(cwd, script)
+        } else {
+            Vec::new()
+        };
+
         let launch_cfg = LaunchConfig {
             python_path: python_bin.to_string(),
             script_path: normalize_dap_path(script),
             cwd: normalize_dap_path(cwd),
             pythonpath: build_pythonpath(cwd, script),
             stop_on_entry,
+            args: args.to_vec(),
+            dotenv_vars,
         };
 
         // Dedicated writer thread so request senders never block on pipe writes.
@@ -465,6 +606,7 @@ impl DebugSession {
         ))
     }
 
+    #[allow(dead_code)]
     pub fn set_breakpoints(&self, file: &Path, lines: &[usize]) {
         let bps: Vec<Breakpoint> = lines
             .iter()
@@ -801,6 +943,24 @@ fn handle_dap_response(
             }
             // Step 2: Send launch request. Note: debugpy emits `initialized` event BEFORE
             // responding to `launch`, so the reader loop handles both asynchronously.
+            let mut env_map = serde_json::Map::new();
+            for (k, v) in &launch_cfg.dotenv_vars {
+                env_map.insert(k.clone(), Value::String(v.clone()));
+            }
+            // Always preserve PYTHONPATH, PYTHONIOENCODING, and PYTHONUNBUFFERED.
+            env_map.insert(
+                "PYTHONPATH".to_string(),
+                Value::String(launch_cfg.pythonpath.clone()),
+            );
+            env_map.insert(
+                "PYTHONIOENCODING".to_string(),
+                Value::String("utf-8".to_string()),
+            );
+            env_map.insert(
+                "PYTHONUNBUFFERED".to_string(),
+                Value::String("1".to_string()),
+            );
+
             let launch_args = json!({
                 "name": "LitePy Debug",
                 "type": "python",
@@ -808,15 +968,12 @@ fn handle_dap_response(
                 "program": launch_cfg.script_path,
                 "cwd": launch_cfg.cwd,
                 "python": [launch_cfg.python_path],
+                "args": launch_cfg.args,
                 "console": "internalConsole",
                 "justMyCode": true,
                 "redirectOutput": true,
                 "stopOnEntry": launch_cfg.stop_on_entry,
-                "env": {
-                    "PYTHONPATH": launch_cfg.pythonpath,
-                    "PYTHONIOENCODING": "utf-8",
-                    "PYTHONUNBUFFERED": "1",
-                },
+                "env": Value::Object(env_map),
             });
             if let Err(e) = core.send_request("launch", Some(launch_args), PendingRequest::Launch) {
                 core.emit(DebugEvent::Error(e));
@@ -1230,6 +1387,7 @@ impl DebugController {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn start_python(
         &mut self,
         python_path: &str,
@@ -1237,16 +1395,26 @@ impl DebugController {
         cwd: &Path,
         breakpoints: &[Breakpoint],
         stop_on_entry: bool,
+        args: &[String],
+        load_dotenv: bool,
     ) -> Result<(), String> {
         self.stop();
-        let (session, rx) =
-            DebugSession::start_python(python_path, script, cwd, breakpoints, stop_on_entry)?;
+        let (session, rx) = DebugSession::start_python(
+            python_path,
+            script,
+            cwd,
+            breakpoints,
+            stop_on_entry,
+            args,
+            load_dotenv,
+        )?;
         self.session = Some(session);
         self.event_rx = Some(rx);
         self.state = DebugState::Starting;
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn set_breakpoints(&self, file: &Path, lines: &[usize]) {
         if let Some(session) = &self.session {
             session.set_breakpoints(file, lines);
@@ -1439,6 +1607,8 @@ impl ScriptRunner {
         python_path: &str,
         script: &Path,
         cwd: &Path,
+        args: &[String],
+        load_dotenv: bool,
     ) -> Result<(), String> {
         self.stop();
 
@@ -1449,11 +1619,23 @@ impl ScriptRunner {
         };
 
         let pythonpath = build_pythonpath(cwd, script);
+        let dotenv_vars = if load_dotenv {
+            load_dotenv_for_run(cwd, script)
+        } else {
+            Vec::new()
+        };
+
         let mut cmd = Command::new(python_bin);
         cmd.arg("-u")
             .arg(script)
-            .current_dir(cwd)
-            .env("PYTHONPATH", &pythonpath)
+            .args(args)
+            .current_dir(cwd);
+
+        for (k, v) in &dotenv_vars {
+            cmd.env(k, v);
+        }
+
+        cmd.env("PYTHONPATH", &pythonpath)
             .env("PYTHONIOENCODING", "utf-8")
             .env("PYTHONUNBUFFERED", "1")
             .stdin(Stdio::null())
@@ -1879,7 +2061,7 @@ print('after_step', d)
 
         let mut controller = DebugController::new();
         controller
-            .start_python(&python, &script_path, &cwd, &[bp], false)
+            .start_python(&python, &script_path, &cwd, &[bp], false, &[], false)
             .expect("start_python failed");
 
         let mut paused_line4 = false;
@@ -2056,7 +2238,7 @@ print(f'你好 LitePy {val}', payload)
 
         let mut runner = ScriptRunner::new();
         runner
-            .start_python(&python, &script_path, &root)
+            .start_python(&python, &script_path, &root, &[], false)
             .expect("ScriptRunner::start_python failed");
         assert!(runner.is_running());
 
@@ -2128,7 +2310,7 @@ print(f'你好 LitePy {val}', payload)
 
         let mut controller = DebugController::new();
         controller
-            .start_python(&python, &script_path, &root, &[bp], false)
+            .start_python(&python, &script_path, &root, &[bp], false, &[], false)
             .expect("DebugController::start_python failed");
 
         let mut paused_line7 = false;
@@ -2181,6 +2363,200 @@ print(f'你好 LitePy {val}', payload)
         assert!(
             stdout_buf.contains("你好 LitePy 42"),
             "Expected UTF-8 stdout from debugged nested script, got: {stdout_buf:?}"
+        );
+    }
+
+    #[test]
+    fn test_split_run_args_and_parse_dotenv() {
+        assert_eq!(
+            split_run_args("--msg \"hello world\" --port=8000 'single arg'"),
+            vec![
+                "--msg".to_string(),
+                "hello world".to_string(),
+                "--port=8000".to_string(),
+                "single arg".to_string(),
+            ]
+        );
+        assert_eq!(split_run_args("   "), Vec::<String>::new());
+        assert_eq!(
+            split_run_args("--quote \"say \\\"hi\\\"\""),
+            vec!["--quote".to_string(), "say \"hi\"".to_string()]
+        );
+
+        let unique = format!(
+            "litepy_dotenv_test_{}_{}.env",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let env_path = std::env::temp_dir().join(unique);
+        let content = "\
+# comment line
+LITEPY_SECRET=hello_env
+export API_KEY=\"quoted value\"
+SINGLE='raw value'
+UNQUOTED=abc # trailing comment
+INVALID-KEY=ignored
+";
+        std::fs::write(&env_path, content).unwrap();
+        let parsed = parse_dotenv_file(&env_path);
+        let _ = std::fs::remove_file(&env_path);
+
+        assert_eq!(
+            parsed,
+            vec![
+                ("LITEPY_SECRET".to_string(), "hello_env".to_string()),
+                ("API_KEY".to_string(), "quoted value".to_string()),
+                ("SINGLE".to_string(), "raw value".to_string()),
+                ("UNQUOTED".to_string(), "abc".to_string()),
+            ]
+        );
+        assert!(parse_dotenv_file(&std::env::temp_dir().join("nonexistent_litepy.env")).is_empty());
+    }
+
+    #[test]
+    fn test_script_runner_args_and_dotenv() {
+        let python = find_debugpy_python()
+            .expect("Python must be installed for ScriptRunner args + dotenv test");
+        let unique = format!(
+            "litepy_args_env_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&root).unwrap();
+
+        std::fs::write(root.join(".env"), "LITEPY_SECRET=hello_env\n").unwrap();
+        let script_path = root.join("args_demo.py");
+        std::fs::write(
+            &script_path,
+            "\
+import os, sys
+print('ARGS:', ' | '.join(sys.argv[1:]))
+print('ENV:', os.environ.get('LITEPY_SECRET', ''))
+",
+        )
+        .unwrap();
+
+        let args = split_run_args("--name \"LitePy V2\"");
+        let mut runner = ScriptRunner::new();
+        runner
+            .start_python(&python, &script_path, &root, &args, true)
+            .expect("start_python failed");
+
+        let mut stdout_buf = String::new();
+        let mut exit_code: Option<Option<i32>> = None;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline && exit_code.is_none() {
+            for ev in runner.poll_events() {
+                match ev {
+                    RunEvent::Output { is_stderr: false, text } => stdout_buf.push_str(&text),
+                    RunEvent::Exited { code, .. } => exit_code = Some(code),
+                    RunEvent::Error(e) => {
+                        let _ = std::fs::remove_dir_all(&root);
+                        panic!("Unexpected error: {e}");
+                    }
+                    _ => {}
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        runner.stop();
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(exit_code, Some(Some(0)));
+        assert!(
+            stdout_buf.contains("--name | LitePy V2"),
+            "Expected parsed args in stdout, got: {stdout_buf:?}"
+        );
+        assert!(
+            stdout_buf.contains("ENV: hello_env"),
+            "Expected .env value in stdout, got: {stdout_buf:?}"
+        );
+    }
+
+    #[test]
+    fn test_debugpy_conditional_breakpoint() {
+        let python = find_debugpy_python()
+            .expect("Python with debugpy must be installed for conditional breakpoint test");
+        let unique = format!(
+            "litepy_cond_bp_{}_{}.py",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let script_path = std::env::temp_dir().join(unique);
+        let script_src = "\
+total = 0
+for i in range(1, 6):
+    total += i
+print('TOTAL:', total)
+";
+        std::fs::write(&script_path, script_src).unwrap();
+        let cwd = script_path.parent().unwrap().to_path_buf();
+
+        // Conditional breakpoint on line 3 (`total += i`) only when `i == 4`
+        let bp = Breakpoint {
+            file: script_path.clone(),
+            line: 3,
+            enabled: true,
+            condition: Some("i == 4".to_string()),
+        };
+
+        let mut controller = DebugController::new();
+        controller
+            .start_python(&python, &script_path, &cwd, &[bp], false, &[], false)
+            .expect("start_python failed");
+
+        let mut stopped_i_values: Vec<String> = Vec::new();
+        let mut finished = false;
+        let mut stdout_buf = String::new();
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline && !finished {
+            for ev in controller.poll_events() {
+                match ev {
+                    DebugEvent::Variables { vars, .. } => {
+                        if let Some(iv) = vars.iter().find(|v| v.name == "i") {
+                            stopped_i_values.push(iv.value.clone());
+                            controller.continue_exec();
+                        }
+                    }
+                    DebugEvent::Output { category, text } if category == "stdout" => {
+                        stdout_buf.push_str(&text);
+                    }
+                    DebugEvent::StateChanged(DebugState::Terminated) => {
+                        finished = true;
+                    }
+                    DebugEvent::Error(e) => {
+                        let _ = std::fs::remove_file(&script_path);
+                        panic!("Unexpected DAP error: {e}");
+                    }
+                    _ => {}
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        controller.stop();
+        let _ = std::fs::remove_file(&script_path);
+
+        assert_eq!(
+            stopped_i_values,
+            vec!["4".to_string()],
+            "Conditional breakpoint should stop ONLY when i == 4"
+        );
+        assert!(finished, "Expected debug session to finish cleanly");
+        assert!(
+            stdout_buf.contains("TOTAL: 15"),
+            "Expected TOTAL: 15 in stdout, got: {stdout_buf:?}"
         );
     }
 }

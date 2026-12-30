@@ -255,6 +255,166 @@ impl Workspace {
         results
     }
 
+    /// Walks the workspace respecting `ignored_dirs` and returns up to `max_files` sorted full paths.
+    pub fn collect_all_files(&self, max_files: usize) -> Vec<PathBuf> {
+        if max_files == 0 {
+            return Vec::new();
+        }
+        let mut files = Vec::new();
+        self.collect_files_recursive(&self.root, max_files, &mut files);
+        files
+    }
+
+    fn collect_files_recursive(&self, dir: &Path, max_files: usize, out: &mut Vec<PathBuf>) {
+        if out.len() >= max_files {
+            return;
+        }
+        let read_dir = match fs::read_dir(dir) {
+            Ok(rd) => rd,
+            Err(_) => return,
+        };
+
+        let mut entries: Vec<(bool, String, PathBuf)> = Vec::new();
+        for entry in read_dir.flatten() {
+            let file_type = match entry.file_type() {
+                Ok(ft) => ft,
+                Err(_) => continue,
+            };
+            if file_type.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let is_dir = file_type.is_dir();
+            if is_dir && self.is_ignored_dir(&name) {
+                continue;
+            }
+            entries.push((is_dir, name, entry.path()));
+        }
+
+        entries.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+
+        for (is_dir, _name, path) in entries {
+            if out.len() >= max_files {
+                break;
+            }
+            if is_dir {
+                self.collect_files_recursive(&path, max_files, out);
+            } else {
+                out.push(normalize_workspace_path(&path));
+            }
+        }
+    }
+
+    /// Fuzzy-searches workspace files for Quick Open (`Ctrl+P`).
+    /// Returns `(full_path, relative_display_path, score)` sorted by score descending.
+    pub fn fuzzy_search_files(&self, query: &str, max_results: usize) -> Vec<(PathBuf, String, i32)> {
+        if max_results == 0 {
+            return Vec::new();
+        }
+        let all_files = self.collect_all_files(5000);
+        let q = query.trim();
+
+        if q.is_empty() {
+            return all_files
+                .into_iter()
+                .take(max_results)
+                .map(|full| {
+                    let rel = self
+                        .relative_path(&full)
+                        .map(|p| p.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or_else(|| full.to_string_lossy().replace('\\', "/"));
+                    (full, rel, 0)
+                })
+                .collect();
+        }
+
+        let needle_chars: Vec<char> = q.to_lowercase().chars().collect();
+        let mut scored: Vec<(PathBuf, String, i32)> = Vec::new();
+
+        for full in all_files {
+            let rel = self
+                .relative_path(&full)
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|| full.to_string_lossy().replace('\\', "/"));
+            if let Some(score) = fuzzy_score_path(&rel, &needle_chars) {
+                scored.push((full, rel, score));
+            }
+        }
+
+        scored.sort_by(|a, b| {
+            b.2.cmp(&a.2)
+                .then_with(|| a.1.len().cmp(&b.1.len()))
+                .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
+        });
+        scored.truncate(max_results);
+        scored
+    }
+
+    /// Creates a new empty file named `name` inside `dir`.
+    pub fn create_file(dir: &Path, name: &str) -> Result<PathBuf, String> {
+        let clean = validate_entry_name(name)?;
+        if !dir.is_dir() {
+            return Err(format!("目标目录不存在：{}", dir.display()));
+        }
+        let target = dir.join(clean);
+        if target.exists() {
+            return Err(format!("目标已存在：{clean}"));
+        }
+        fs::write(&target, "").map_err(|e| format!("创建文件失败：{e}"))?;
+        Ok(normalize_workspace_path(&target))
+    }
+
+    /// Creates a new subdirectory named `name` inside `dir`.
+    pub fn create_folder(dir: &Path, name: &str) -> Result<PathBuf, String> {
+        let clean = validate_entry_name(name)?;
+        if !dir.is_dir() {
+            return Err(format!("目标目录不存在：{}", dir.display()));
+        }
+        let target = dir.join(clean);
+        if target.exists() {
+            return Err(format!("目标已存在：{clean}"));
+        }
+        fs::create_dir(&target).map_err(|e| format!("创建文件夹失败：{e}"))?;
+        Ok(normalize_workspace_path(&target))
+    }
+
+    /// Renames `old_path` to sibling `new_name`.
+    pub fn rename_path(old_path: &Path, new_name: &str) -> Result<PathBuf, String> {
+        let clean = validate_entry_name(new_name)?;
+        if !old_path.exists() {
+            return Err(format!("原路径不存在：{}", old_path.display()));
+        }
+        let parent = old_path
+            .parent()
+            .ok_or_else(|| "无法重命名根目录".to_string())?;
+        let new_path = parent.join(clean);
+        if new_path == old_path {
+            return Ok(normalize_workspace_path(&new_path));
+        }
+        if new_path.exists() {
+            return Err(format!("目标名称已存在：{clean}"));
+        }
+        fs::rename(old_path, &new_path).map_err(|e| format!("重命名失败：{e}"))?;
+        Ok(normalize_workspace_path(&new_path))
+    }
+
+    /// Deletes a file or directory recursively from disk.
+    pub fn delete_path(path: &Path) -> Result<(), String> {
+        if !path.exists() {
+            return Err(format!("路径不存在：{}", path.display()));
+        }
+        if path.is_dir() {
+            fs::remove_dir_all(path).map_err(|e| format!("删除文件夹失败：{e}"))?;
+        } else {
+            fs::remove_file(path).map_err(|e| format!("删除文件失败：{e}"))?;
+        }
+        Ok(())
+    }
+
     fn search_dir_recursive(
         &self,
         dir: &Path,
@@ -308,6 +468,105 @@ impl Workspace {
             }
         }
     }
+}
+
+fn validate_entry_name(raw: &str) -> Result<&str, String> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err("名称不能为空".to_string());
+    }
+    if name == "." || name == ".." {
+        return Err("名称不能为 '.' 或 '..'".to_string());
+    }
+    if name.contains('/') || name.contains('\\') || name.contains('\0') {
+        return Err("名称不能包含路径分隔符 '/' 或 '\\'".to_string());
+    }
+    #[cfg(windows)]
+    if name.chars().any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*')) {
+        return Err("名称包含 Windows 不允许的非法字符".to_string());
+    }
+    Ok(name)
+}
+
+fn fuzzy_score_path(rel_path: &str, needle: &[char]) -> Option<i32> {
+    let filename = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    let file_score = fuzzy_subsequence_score(filename, needle).map(|s| s + 120);
+    let full_score = fuzzy_subsequence_score(rel_path, needle);
+
+    match (file_score, full_score) {
+        (Some(fs), Some(ps)) => Some(fs.max(ps)),
+        (Some(fs), None) => Some(fs),
+        (None, Some(ps)) => Some(ps),
+        (None, None) => None,
+    }
+}
+
+fn fuzzy_subsequence_score(haystack: &str, needle: &[char]) -> Option<i32> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    let hay_chars: Vec<char> = haystack.chars().collect();
+    let hay_lower: Vec<char> = haystack.to_lowercase().chars().collect();
+    if needle.len() > hay_lower.len() {
+        return None;
+    }
+
+    let mut score: i32 = 0;
+    let mut n_idx = 0usize;
+    let mut prev_match: Option<usize> = None;
+    let mut first_match: Option<usize> = None;
+    let mut consecutive = 0i32;
+
+    for (h_idx, &ch) in hay_lower.iter().enumerate() {
+        if ch == needle[n_idx] {
+            score += 10;
+
+            if h_idx == 0 {
+                score += 35;
+            } else {
+                let prev = hay_chars[h_idx - 1];
+                if matches!(prev, '/' | '\\' | '_' | '-' | '.' | ' ') {
+                    score += 28;
+                } else if hay_chars[h_idx].is_uppercase() && prev.is_lowercase() {
+                    score += 18;
+                }
+            }
+
+            if let Some(prev) = prev_match {
+                let gap = h_idx - prev - 1;
+                if gap == 0 {
+                    consecutive += 1;
+                    score += 16 + consecutive * 4;
+                } else {
+                    consecutive = 0;
+                    score -= (gap as i32 * 3).min(24);
+                }
+            } else {
+                first_match = Some(h_idx);
+            }
+
+            prev_match = Some(h_idx);
+            n_idx += 1;
+            if n_idx == needle.len() {
+                break;
+            }
+        }
+    }
+
+    if n_idx < needle.len() {
+        return None;
+    }
+
+    // Prefer tight spans and shorter/exact filenames.
+    if let (Some(first), Some(last)) = (first_match, prev_match) {
+        let span_extra = (last - first + 1).saturating_sub(needle.len()) as i32;
+        score -= (span_extra * 2).min(40);
+    }
+    if hay_lower.len() == needle.len() {
+        score += 80;
+    }
+    score -= (hay_lower.len() as i32 - needle.len() as i32).min(60);
+    Some(score)
 }
 
 fn read_sorted_dir_entries(
@@ -604,6 +863,70 @@ mod tests {
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].line, 1);
         assert_eq!(matches[0].column, 4);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_fuzzy_search_files_ranking() {
+        let root = make_temp_dir("fuzzy");
+        fs::create_dir_all(root.join("src").join("utils")).unwrap();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join("src").join("main.py"), "").unwrap();
+        fs::write(root.join("src").join("utils").join("helper.py"), "").unwrap();
+        fs::write(root.join("src").join("utils").join("http_client.py"), "").unwrap();
+        fs::write(root.join("README.md"), "").unwrap();
+        fs::write(root.join(".git").join("helper.py"), "").unwrap();
+
+        let ws = Workspace::open_folder(root.clone()).unwrap();
+
+        // Empty query returns all non-ignored files.
+        let all = ws.fuzzy_search_files("", 20);
+        assert_eq!(all.len(), 4);
+
+        // Filename match ranks highest.
+        let res = ws.fuzzy_search_files("hlp", 10);
+        assert!(!res.is_empty());
+        assert_eq!(res[0].1, "src/utils/helper.py");
+
+        // Segment acronym match works cleanly.
+        let hc = ws.fuzzy_search_files("hc", 10);
+        assert!(!hc.is_empty());
+        assert_eq!(hc[0].1, "src/utils/http_client.py");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_workspace_file_operations_and_validation() {
+        let root = make_temp_dir("file_ops");
+
+        // Validation rejects empty, dot, and separator names.
+        assert!(Workspace::create_file(&root, "").is_err());
+        assert!(Workspace::create_file(&root, "..").is_err());
+        assert!(Workspace::create_file(&root, "a/b.py").is_err());
+        assert!(Workspace::create_folder(&root, r"a\b").is_err());
+
+        // Create folder + file + duplicate rejection.
+        let folder = Workspace::create_folder(&root, "pkg").expect("create folder");
+        assert!(folder.is_dir());
+        assert!(Workspace::create_folder(&root, "pkg").is_err());
+
+        let file = Workspace::create_file(&folder, "mod.py").expect("create file");
+        assert!(file.is_file());
+        assert!(Workspace::create_file(&folder, "mod.py").is_err());
+
+        // Rename file & folder.
+        let renamed_file = Workspace::rename_path(&file, "core.py").expect("rename file");
+        assert!(renamed_file.is_file());
+        assert!(!file.exists());
+        assert!(Workspace::rename_path(&renamed_file, "../bad.py").is_err());
+
+        // Delete file & folder.
+        Workspace::delete_path(&renamed_file).expect("delete file");
+        assert!(!renamed_file.exists());
+        Workspace::delete_path(&folder).expect("delete folder");
+        assert!(!folder.exists());
 
         let _ = fs::remove_dir_all(&root);
     }

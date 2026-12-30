@@ -1,17 +1,17 @@
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use egui::text::LayoutJob;
 use egui::{Color32, FontId, Stroke, TextFormat};
 use syntect::easy::HighlightLines;
 use syntect::highlighting::{
     Color as SyntectColor, FontStyle, ScopeSelectors, Style, StyleModifier, Theme, ThemeItem,
-    ThemeSet, ThemeSettings,
+    ThemeSettings,
 };
 use syntect::parsing::SyntaxSet;
 use syntect::util::LinesWithEndings;
@@ -22,11 +22,20 @@ use crate::workspace::{is_likely_binary, normalize_workspace_path};
 /// Maximum number of undo snapshots retained per open document tab.
 pub const MAX_UNDO_HISTORY: usize = 100;
 
-/// Maximum file size (16 MiB) allowed to be opened in the text editor.
-pub const MAX_OPEN_FILE_SIZE: u64 = 16 * 1024 * 1024;
+/// Maximum file size (32 MiB) allowed to be opened in the text editor.
+pub const MAX_OPEN_FILE_SIZE: u64 = 32 * 1024 * 1024;
+
+/// Line count threshold above which `SyntaxHighlighter` switches to the fast-path scanner.
+const LARGE_FILE_LINE_THRESHOLD: usize = 2_500;
+
+/// Byte size threshold above which `SyntaxHighlighter` switches to the fast-path scanner.
+const LARGE_FILE_BYTE_THRESHOLD: usize = 250_000;
 
 /// Default vibrant syntect theme used for code highlighting.
 pub const DEFAULT_SYNTAX_THEME: &str = "strawberry-milk";
+
+/// Fallback theme when an unknown theme name is requested.
+const FALLBACK_SYNTAX_THEME: &str = "aurora-dark";
 
 /// Maximum cached `LayoutJob` entries kept in `SyntaxHighlighter`.
 const HIGHLIGHT_CACHE_CAPACITY: usize = 8;
@@ -36,6 +45,13 @@ const ACTIVE_DEBUG_LINE_BG_DARK: Color32 = Color32::from_rgb(0x3D, 0x33, 0x1E);
 
 /// Soft warm butter-yellow background tint for the active debugger execution line (light themes).
 const ACTIVE_DEBUG_LINE_BG_LIGHT: Color32 = Color32::from_rgb(0xFE, 0xF0, 0xA8);
+
+/// Lazily initialized default `SyntaxSet` shared across `SyntaxHighlighter` instances.
+static SHARED_SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
+
+fn shared_syntax_set() -> &'static SyntaxSet {
+    SHARED_SYNTAX_SET.get_or_init(SyntaxSet::load_defaults_newlines)
+}
 
 /// Normalizes a file path consistently across editor tabs, breakpoints, and DAP events.
 pub fn normalize_path(path: &Path) -> PathBuf {
@@ -294,14 +310,243 @@ impl DocumentTab {
         }
         self.content.chars().count()
     }
+
+    /// Toggles line comments on the inclusive 1-based line range `start_line_1based..=end_line_1based`.
+    /// Uses `# ` for Python/shell/YAML/TOML/plain text and `// ` for Rust/JS/TS/C/C++/Go/Java.
+    /// If all non-empty lines in range are commented, uncomments them; otherwise comments them.
+    pub fn toggle_line_comment(&mut self, start_line_1based: usize, end_line_1based: usize) {
+        let ext = self.extension().to_ascii_lowercase();
+        let (prefix_space, prefix_bare) = match ext.as_str() {
+            "rs" | "js" | "ts" | "jsx" | "tsx" | "c" | "cpp" | "cc" | "h" | "hpp" | "go"
+            | "java" | "cs" | "swift" | "kt" => ("// ", "//"),
+            _ => ("# ", "#"),
+        };
+
+        let mut lines: Vec<String> = self.content.split('\n').map(String::from).collect();
+        if lines.is_empty() {
+            return;
+        }
+        let lo = start_line_1based.min(end_line_1based).max(1) - 1;
+        let hi = start_line_1based
+            .max(end_line_1based)
+            .max(1)
+            .min(lines.len())
+            - 1;
+        if lo > hi || lo >= lines.len() {
+            return;
+        }
+
+        let mut non_empty_count = 0usize;
+        let mut all_commented = true;
+        for line in &lines[lo..=hi] {
+            let clean = line.trim_end_matches('\r');
+            let trimmed = clean.trim_start();
+            if trimmed.is_empty() {
+                continue;
+            }
+            non_empty_count += 1;
+            if !trimmed.starts_with(prefix_bare) {
+                all_commented = false;
+                break;
+            }
+        }
+
+        let previous = self.content.clone();
+        if non_empty_count > 0 && all_commented {
+            // Uncomment each non-empty line in range.
+            for line in &mut lines[lo..=hi] {
+                let has_cr = line.ends_with('\r');
+                let body = if has_cr { &line[..line.len() - 1] } else { line.as_str() };
+                let leading_ws = body.len() - body.trim_start().len();
+                let after = &body[leading_ws..];
+                let new_body = if let Some(rest) = after.strip_prefix(prefix_space) {
+                    format!("{}{}", &body[..leading_ws], rest)
+                } else if let Some(rest) = after.strip_prefix(prefix_bare) {
+                    format!("{}{}", &body[..leading_ws], rest)
+                } else {
+                    continue;
+                };
+                *line = if has_cr { format!("{new_body}\r") } else { new_body };
+            }
+        } else {
+            // Comment lines at the minimum indentation among non-empty lines (or 0 if all empty).
+            let min_indent = lines[lo..=hi]
+                .iter()
+                .filter_map(|line| {
+                    let clean = line.trim_end_matches('\r');
+                    let trimmed = clean.trim_start();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(clean.len() - trimmed.len())
+                    }
+                })
+                .min()
+                .unwrap_or(0);
+
+            for line in &mut lines[lo..=hi] {
+                let has_cr = line.ends_with('\r');
+                let body = if has_cr { &line[..line.len() - 1] } else { line.as_str() };
+                if non_empty_count > 0 && body.trim().is_empty() {
+                    continue;
+                }
+                let insert_at = min_indent.min(body.len());
+                let new_body = format!("{}{}{}", &body[..insert_at], prefix_space, &body[insert_at..]);
+                *line = if has_cr { format!("{new_body}\r") } else { new_body };
+            }
+        }
+
+        let updated = lines.join("\n");
+        if updated != self.content {
+            self.content = updated;
+            self.push_undo(previous);
+        }
+    }
+
+    /// Indents or unindents the inclusive 1-based line range `start_line_1based..=end_line_1based`.
+    pub fn indent_lines(
+        &mut self,
+        start_line_1based: usize,
+        end_line_1based: usize,
+        tab_size: usize,
+        unindent: bool,
+    ) {
+        let step = tab_size.max(1);
+        let indent_str = " ".repeat(step);
+        let mut lines: Vec<String> = self.content.split('\n').map(String::from).collect();
+        if lines.is_empty() {
+            return;
+        }
+        let lo = start_line_1based.min(end_line_1based).max(1) - 1;
+        let hi = start_line_1based
+            .max(end_line_1based)
+            .max(1)
+            .min(lines.len())
+            - 1;
+        if lo > hi || lo >= lines.len() {
+            return;
+        }
+
+        let previous = self.content.clone();
+        for line in &mut lines[lo..=hi] {
+            let has_cr = line.ends_with('\r');
+            let body = if has_cr { &line[..line.len() - 1] } else { line.as_str() };
+            let new_body = if unindent {
+                if let Some(rest) = body.strip_prefix('\t') {
+                    rest.to_string()
+                } else {
+                    let leading_spaces = body.bytes().take_while(|&b| b == b' ').count();
+                    let remove = leading_spaces.min(step);
+                    body[remove..].to_string()
+                }
+            } else {
+                format!("{indent_str}{body}")
+            };
+            *line = if has_cr { format!("{new_body}\r") } else { new_body };
+        }
+
+        let updated = lines.join("\n");
+        if updated != self.content {
+            self.content = updated;
+            self.push_undo(previous);
+        }
+    }
+
+    /// Computes `\n` + indentation to insert on Enter at `cursor_char_idx`.
+    /// Preserves current line indentation and adds `tab_size` spaces after `:` (in Python)
+    /// or opening brackets (`{`, `(`, `[`).
+    pub fn smart_newline_indent(
+        content: &str,
+        cursor_char_idx: usize,
+        tab_size: usize,
+        is_python: bool,
+    ) -> String {
+        let byte_idx = content
+            .char_indices()
+            .nth(cursor_char_idx)
+            .map(|(b, _)| b)
+            .unwrap_or(content.len());
+        let before = &content[..byte_idx];
+        let line_start = before.rfind('\n').map(|p| p + 1).unwrap_or(0);
+        let current_line_before = &before[line_start..];
+
+        let base_indent: String = current_line_before
+            .chars()
+            .take_while(|&c| c == ' ' || c == '\t')
+            .collect();
+
+        // Strip trailing inline comment before checking line-ending opener.
+        let trimmed_code = if is_python {
+            strip_inline_hash_comment(current_line_before).trim_end()
+        } else {
+            current_line_before.trim_end()
+        };
+
+        let increase = if is_python {
+            trimmed_code.ends_with(':')
+                || trimmed_code.ends_with('(')
+                || trimmed_code.ends_with('[')
+                || trimmed_code.ends_with('{')
+        } else {
+            trimmed_code.ends_with('{')
+                || trimmed_code.ends_with('(')
+                || trimmed_code.ends_with('[')
+        };
+
+        let mut out = String::with_capacity(1 + base_indent.len() + tab_size);
+        out.push('\n');
+        out.push_str(&base_indent);
+        if increase {
+            for _ in 0..tab_size.max(1) {
+                out.push(' ');
+            }
+        }
+        out
+    }
+
+    /// Returns the matching auto-closing delimiter for an opening character.
+    pub fn auto_pair_closing(ch: char) -> Option<char> {
+        match ch {
+            '(' => Some(')'),
+            '[' => Some(']'),
+            '{' => Some('}'),
+            '"' => Some('"'),
+            '\'' => Some('\''),
+            _ => None,
+        }
+    }
 }
 
-/// Manages all open editor tabs, active tab selection, and source breakpoints.
+fn strip_inline_hash_comment(line: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if (in_single || in_double) && ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if !in_double && ch == '\'' {
+            in_single = !in_single;
+        } else if !in_single && ch == '"' {
+            in_double = !in_double;
+        } else if !in_single && !in_double && ch == '#' {
+            return &line[..idx];
+        }
+    }
+    line
+}
+
+/// Manages all open editor tabs, active tab selection, and source breakpoints (including conditions).
 #[derive(Debug, Default)]
 pub struct EditorState {
     pub tabs: Vec<DocumentTab>,
     pub active_tab: Option<usize>,
-    pub breakpoints: BTreeMap<PathBuf, BTreeSet<usize>>,
+    pub breakpoints: BTreeMap<PathBuf, BTreeMap<usize, Option<String>>>,
     untitled_counter: usize,
 }
 
@@ -448,12 +693,15 @@ impl EditorState {
         }
         let normalized = normalize_path(file);
         let lines = self.breakpoints.entry(normalized.clone()).or_default();
-        let added = if lines.contains(&line) {
-            lines.remove(&line);
-            false
-        } else {
-            lines.insert(line);
-            true
+        let added = match lines.entry(line) {
+            std::collections::btree_map::Entry::Occupied(entry) => {
+                entry.remove();
+                false
+            }
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(None);
+                true
+            }
         };
         if lines.is_empty() {
             self.breakpoints.remove(&normalized);
@@ -461,11 +709,41 @@ impl EditorState {
         added
     }
 
+    /// Sets or updates a conditional breakpoint at 1-based `line` for `file`.
+    /// Creates the breakpoint if it does not yet exist; trims empty conditions to `None`.
+    pub fn set_breakpoint_condition(
+        &mut self,
+        file: &Path,
+        line: usize,
+        condition: Option<String>,
+    ) {
+        if line == 0 {
+            return;
+        }
+        let cleaned = condition
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty());
+        let normalized = normalize_path(file);
+        self.breakpoints
+            .entry(normalized)
+            .or_default()
+            .insert(line, cleaned);
+    }
+
+    /// Returns the condition string of a breakpoint on `file` at `line`, if any.
+    pub fn breakpoint_condition(&self, file: &Path, line: usize) -> Option<&str> {
+        let normalized = normalize_path(file);
+        self.breakpoints
+            .get(&normalized)
+            .and_then(|lines| lines.get(&line))
+            .and_then(|cond| cond.as_deref())
+    }
+
     /// Removes a specific breakpoint if present. Returns `true` if it existed.
     pub fn remove_breakpoint(&mut self, file: &Path, line: usize) -> bool {
         let normalized = normalize_path(file);
         if let Some(lines) = self.breakpoints.get_mut(&normalized) {
-            let existed = lines.remove(&line);
+            let existed = lines.remove(&line).is_some();
             if lines.is_empty() {
                 self.breakpoints.remove(&normalized);
             }
@@ -487,16 +765,37 @@ impl EditorState {
         let normalized = normalize_path(file);
         self.breakpoints
             .get(&normalized)
-            .map(|lines| lines.contains(&line))
+            .map(|lines| lines.contains_key(&line))
             .unwrap_or(false)
     }
 
     /// Returns sorted 1-based breakpoint line numbers for `file`.
+    #[allow(dead_code)]
     pub fn breakpoints_for_file(&self, file: &Path) -> Vec<usize> {
         let normalized = normalize_path(file);
         self.breakpoints
             .get(&normalized)
-            .map(|lines| lines.iter().copied().collect())
+            .map(|lines| lines.keys().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// Returns all breakpoints for `file` as `crate::types::Breakpoint` entries (preserving conditions).
+    #[allow(dead_code)]
+    pub fn breakpoints_detailed_for_file(&self, file: &Path) -> Vec<Breakpoint> {
+        let normalized = normalize_path(file);
+        self.breakpoints
+            .get(&normalized)
+            .map(|lines| {
+                lines
+                    .iter()
+                    .map(|(&line, cond)| Breakpoint {
+                        file: normalized.clone(),
+                        line,
+                        enabled: true,
+                        condition: cond.clone(),
+                    })
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -504,16 +803,80 @@ impl EditorState {
     pub fn all_breakpoints(&self) -> Vec<Breakpoint> {
         let mut out = Vec::new();
         for (file, lines) in &self.breakpoints {
-            for &line in lines {
+            for (&line, cond) in lines {
                 out.push(Breakpoint {
                     file: file.clone(),
                     line,
                     enabled: true,
-                    condition: None,
+                    condition: cond.clone(),
                 });
             }
         }
         out
+    }
+
+    /// Updates open tabs and breakpoint file paths after a file or folder rename.
+    pub fn update_path_after_rename(&mut self, old_path: &Path, new_path: &Path) {
+        let old_norm = normalize_path(old_path);
+        let new_norm = normalize_path(new_path);
+
+        for tab in &mut self.tabs {
+            let Some(ref tab_path) = tab.path else {
+                continue;
+            };
+            if *tab_path == old_norm {
+                tab.path = Some(new_norm.clone());
+                if let Some(name) = new_norm.file_name().map(|n| n.to_string_lossy().into_owned()) {
+                    if !name.is_empty() {
+                        tab.title = name;
+                    }
+                }
+            } else if let Ok(rel) = tab_path.strip_prefix(&old_norm) {
+                let updated = new_norm.join(rel);
+                tab.path = Some(updated);
+            }
+        }
+
+        let moved_keys: Vec<PathBuf> = self
+            .breakpoints
+            .keys()
+            .filter(|k| **k == old_norm || k.starts_with(&old_norm))
+            .cloned()
+            .collect();
+
+        for key in moved_keys {
+            if let Some(lines) = self.breakpoints.remove(&key) {
+                let updated_key = if key == old_norm {
+                    new_norm.clone()
+                } else if let Ok(rel) = key.strip_prefix(&old_norm) {
+                    new_norm.join(rel)
+                } else {
+                    key
+                };
+                self.breakpoints.insert(updated_key, lines);
+            }
+        }
+    }
+
+    /// Closes open tabs and clears breakpoints located at or underneath `removed_path`.
+    pub fn close_tabs_under_path(&mut self, removed_path: &Path) {
+        let removed_norm = normalize_path(removed_path);
+        let mut idx = 0usize;
+        while idx < self.tabs.len() {
+            let matches = self.tabs[idx]
+                .path
+                .as_ref()
+                .map(|p| *p == removed_norm || p.starts_with(&removed_norm))
+                .unwrap_or(false);
+            if matches {
+                self.close_tab(idx);
+            } else {
+                idx += 1;
+            }
+        }
+
+        self.breakpoints
+            .retain(|k, _| *k != removed_norm && !k.starts_with(&removed_norm));
     }
 }
 
@@ -527,11 +890,11 @@ struct HighlightCacheKey {
     theme_name: String,
 }
 
-/// Syntax highlighter backed by `syntect` (`default-fancy`) with an internal `LayoutJob` cache
-/// so 60fps `egui` repaints do not re-tokenize unchanged buffers.
+/// Syntax highlighter backed by `syntect` (with lazy `OnceLock<SyntaxSet>` and 6 custom
+/// programmatic themes, no bundled `default-themes`), plus an internal `LayoutJob` cache
+/// and a fast-path highlighter for large files (> 2,500 lines or > 250 KB).
 pub struct SyntaxHighlighter {
-    syntax_set: SyntaxSet,
-    theme_set: ThemeSet,
+    themes: BTreeMap<String, Theme>,
     theme_name: String,
     cache: Mutex<Vec<(HighlightCacheKey, LayoutJob)>>,
 }
@@ -543,54 +906,48 @@ impl Default for SyntaxHighlighter {
 }
 
 impl SyntaxHighlighter {
-    /// Initializes default syntect syntaxes (with newlines), built-in fallback themes,
-    /// and 6 programmatic themes (`strawberry-milk`, `matcha-pudding`, `aurora-dark`,
-    /// `vibrant-light`, `dracula-neon`, `emerald-forest`).
+    /// Initializes the 6 custom programmatic themes (`strawberry-milk`, `matcha-pudding`,
+    /// `aurora-dark`, `vibrant-light`, `dracula-neon`, `emerald-forest`).
+    /// `SyntaxSet` itself is loaded lazily on first use via `OnceLock`.
     pub fn new() -> Self {
-        let syntax_set = SyntaxSet::load_defaults_newlines();
-        let mut theme_set = ThemeSet::load_defaults();
-        for (name, theme) in build_vibrant_themes() {
-            theme_set.themes.insert(name, theme);
-        }
+        let themes: BTreeMap<String, Theme> = build_vibrant_themes().into_iter().collect();
 
-        let theme_name = if theme_set.themes.contains_key(DEFAULT_SYNTAX_THEME) {
+        let theme_name = if themes.contains_key(DEFAULT_SYNTAX_THEME) {
             DEFAULT_SYNTAX_THEME.to_string()
         } else {
-            theme_set
-                .themes
-                .keys()
-                .next()
-                .cloned()
-                .unwrap_or_default()
+            FALLBACK_SYNTAX_THEME.to_string()
         };
 
         Self {
-            syntax_set,
-            theme_set,
+            themes,
             theme_name,
             cache: Mutex::new(Vec::with_capacity(HIGHLIGHT_CACHE_CAPACITY)),
         }
     }
 
-    /// Switches the active highlighting theme if present in `ThemeSet`.
+    /// Switches the active highlighting theme.
+    /// Returns `true` if `theme_name` is a known custom theme; otherwise falls back to
+    /// `"aurora-dark"` and returns `false`.
     pub fn set_theme(&mut self, theme_name: &str) -> bool {
-        if self.theme_set.themes.contains_key(theme_name) {
+        if self.themes.contains_key(theme_name) {
             if self.theme_name != theme_name {
                 self.theme_name = theme_name.to_string();
                 self.clear_cache();
             }
             true
         } else {
+            if self.theme_name != FALLBACK_SYNTAX_THEME {
+                self.theme_name = FALLBACK_SYNTAX_THEME.to_string();
+                self.clear_cache();
+            }
             false
         }
     }
 
-    /// Returns the list of available syntect theme names.
+    /// Returns the list of available custom theme names.
     #[allow(dead_code)]
     pub fn available_themes(&self) -> Vec<String> {
-        let mut names: Vec<String> = self.theme_set.themes.keys().cloned().collect();
-        names.sort();
-        names
+        self.themes.keys().cloned().collect()
     }
 
     /// Clears the cached `LayoutJob` entries.
@@ -612,8 +969,16 @@ impl SyntaxHighlighter {
         }
     }
 
+    fn current_theme(&self) -> &Theme {
+        self.themes
+            .get(&self.theme_name)
+            .or_else(|| self.themes.get(FALLBACK_SYNTAX_THEME))
+            .expect("custom themes are always populated")
+    }
+
     /// Highlights `code` for `extension` into an `egui::text::LayoutJob`.
     /// Uses a lightweight cache keyed by `(extension, content_hash, content_len, font_size, active_debug_line, theme)`.
+    /// Automatically switches to a fast-path scanner for large files (> 2,500 lines or > 250 KB).
     pub fn highlight_to_layout_job(
         &self,
         code: &str,
@@ -666,30 +1031,19 @@ impl SyntaxHighlighter {
             return job;
         }
 
-        let syntax = self
-            .syntax_set
+        let is_large = code.len() > LARGE_FILE_BYTE_THRESHOLD
+            || code.bytes().filter(|&b| b == b'\n').count() >= LARGE_FILE_LINE_THRESHOLD;
+        if is_large {
+            return self.build_fast_large_layout_job(code, clean_ext, font_size, active_debug_line);
+        }
+
+        let syntax_set = shared_syntax_set();
+        let syntax = syntax_set
             .find_syntax_by_extension(clean_ext)
-            .or_else(|| self.syntax_set.find_syntax_by_token(clean_ext))
-            .unwrap_or_else(|| self.syntax_set.find_syntax_plain_text());
+            .or_else(|| syntax_set.find_syntax_by_token(clean_ext))
+            .unwrap_or_else(|| syntax_set.find_syntax_plain_text());
 
-        let Some(theme) = self
-            .theme_set
-            .themes
-            .get(&self.theme_name)
-            .or_else(|| self.theme_set.themes.values().next())
-        else {
-            job.append(
-                code,
-                0.0,
-                TextFormat {
-                    font_id: FontId::monospace(font_size),
-                    color: Color32::from_rgb(212, 217, 226),
-                    ..Default::default()
-                },
-            );
-            return job;
-        };
-
+        let theme = self.current_theme();
         let mut highlighter = HighlightLines::new(syntax, theme);
         let font_id = FontId::monospace(font_size);
         let debug_bg = self.active_debug_bg();
@@ -704,7 +1058,7 @@ impl SyntaxHighlighter {
             };
 
             let ranges = highlighter
-                .highlight_line(line, &self.syntax_set)
+                .highlight_line(line, syntax_set)
                 .unwrap_or_else(|_| vec![(Style::default(), line)]);
 
             for (style, text) in ranges {
@@ -729,6 +1083,116 @@ impl SyntaxHighlighter {
                 };
                 job.append(text, 0.0, format);
             }
+        }
+
+        job
+    }
+
+    /// Ultra-fast fallback highlighter for very large files (> 2,500 lines or > 250 KB)
+    /// so 10,000+ line buffers stay well under 5 ms per rebuild with zero UI stutter.
+    fn build_fast_large_layout_job(
+        &self,
+        code: &str,
+        clean_ext: &str,
+        font_size: f32,
+        active_debug_line: Option<usize>,
+    ) -> LayoutJob {
+        let mut job = LayoutJob::default();
+        job.wrap.max_width = f32::INFINITY;
+
+        let theme = self.current_theme();
+        let fg_raw = theme
+            .settings
+            .foreground
+            .unwrap_or(rgb(0xE6, 0xEC, 0xF8));
+        let default_fg = Color32::from_rgb(fg_raw.r, fg_raw.g, fg_raw.b);
+        let comment_fg = theme
+            .scopes
+            .first()
+            .and_then(|s| s.style.foreground)
+            .map(|c| Color32::from_rgb(c.r, c.g, c.b))
+            .unwrap_or(default_fg);
+        let keyword_fg = theme
+            .scopes
+            .get(1)
+            .and_then(|s| s.style.foreground)
+            .map(|c| Color32::from_rgb(c.r, c.g, c.b))
+            .unwrap_or(default_fg);
+
+        let font_id = FontId::monospace(font_size);
+        let debug_bg = self.active_debug_bg();
+        let hash_comment = matches!(
+            clean_ext,
+            "py" | "pyi" | "sh" | "bash" | "yml" | "yaml" | "toml" | "rb"
+        );
+        let slash_comment = matches!(
+            clean_ext,
+            "rs" | "js" | "ts" | "jsx" | "tsx" | "c" | "cpp" | "go" | "java"
+        );
+
+        let normal_fmt = TextFormat {
+            font_id: font_id.clone(),
+            color: default_fg,
+            ..Default::default()
+        };
+        let comment_fmt = TextFormat {
+            font_id: font_id.clone(),
+            color: comment_fg,
+            italics: true,
+            ..Default::default()
+        };
+        let keyword_fmt = TextFormat {
+            font_id: font_id.clone(),
+            color: keyword_fg,
+            ..Default::default()
+        };
+
+        // Coalesce consecutive plain lines to minimize LayoutJob section count on huge files.
+        let mut plain_start: Option<usize> = None;
+        let mut byte_cursor = 0usize;
+
+        for (idx, line) in LinesWithEndings::from(code).enumerate() {
+            let line_no = idx + 1;
+            let is_debug = active_debug_line == Some(line_no);
+            let trimmed = line.trim_start();
+            let is_comment = (hash_comment && trimmed.starts_with('#'))
+                || (slash_comment && trimmed.starts_with("//"));
+            let is_decl = (clean_ext == "py"
+                && (trimmed.starts_with("def ")
+                    || trimmed.starts_with("async def ")
+                    || trimmed.starts_with("class ")))
+                || (clean_ext == "rs"
+                    && (trimmed.starts_with("fn ")
+                        || trimmed.starts_with("pub fn ")
+                        || trimmed.starts_with("struct ")
+                        || trimmed.starts_with("pub struct ")));
+
+            if !is_debug && !is_comment && !is_decl {
+                if plain_start.is_none() {
+                    plain_start = Some(byte_cursor);
+                }
+            } else {
+                if let Some(start) = plain_start.take() {
+                    job.append(&code[start..byte_cursor], 0.0, normal_fmt.clone());
+                }
+                let mut fmt = if is_comment {
+                    comment_fmt.clone()
+                } else if is_decl {
+                    keyword_fmt.clone()
+                } else {
+                    normal_fmt.clone()
+                };
+                if is_debug {
+                    fmt.background = debug_bg;
+                }
+                job.append(line, 0.0, fmt);
+            }
+
+            byte_cursor += line.len();
+        }
+
+        if let Some(start) = plain_start {
+            job.append(&code[start..], 0.0, normal_fmt);
         }
 
         job
@@ -1212,13 +1676,144 @@ mod tests {
             .iter()
             .any(|s| s.format.color == Color32::from_rgb(0x34, 0xD3, 0x99)));
 
-        // Built-in syntect fallback themes remain available.
-        assert!(hl.set_theme("base16-ocean.dark"));
+        // Unknown theme falls back cleanly to aurora-dark and returns false.
         assert!(!hl.set_theme("nonexistent-theme"));
+        let job_fallback = hl.highlight_to_layout_job(code, "py", 14.0, None);
+        assert!(job_fallback
+            .sections
+            .iter()
+            .any(|s| s.format.color == Color32::from_rgb(0xC7, 0x92, 0xEA)));
 
         // Empty input produces empty LayoutJob cleanly.
         let empty = hl.highlight_to_layout_job("", "py", 14.0, None);
         assert!(empty.text.is_empty());
+    }
+
+    #[test]
+    fn test_large_file_fast_highlighting() {
+        let hl = SyntaxHighlighter::new();
+        let mut big = String::with_capacity(5_000 * 32);
+        for i in 1..=5_000 {
+            if i % 100 == 0 {
+                big.push_str("# section comment\n");
+            } else if i % 50 == 0 {
+                big.push_str(&format!("def func_{i}(x):\n"));
+            } else {
+                big.push_str(&format!("    value_{i} = {i} + 1\n"));
+            }
+        }
+
+        let start = std::time::Instant::now();
+        let job = hl.highlight_to_layout_job(&big, "py", 14.0, Some(2500));
+        let elapsed = start.elapsed();
+
+        assert_eq!(job.text, big);
+        assert!(job
+            .sections
+            .iter()
+            .any(|s| s.format.background == ACTIVE_DEBUG_LINE_BG_LIGHT));
+        // Fast path should complete well under 250 ms even in debug builds.
+        assert!(
+            elapsed.as_millis() < 250,
+            "large file highlight took {} ms",
+            elapsed.as_millis()
+        );
+    }
+
+    #[test]
+    fn test_smart_editing_helpers_and_undo() {
+        // Toggle Python line comments (# ) and undo.
+        let mut py_doc = DocumentTab::new_untitled("test.py");
+        py_doc.path = Some(PathBuf::from("test.py"));
+        py_doc.content = "    a = 1\n    b = 2\n\n    c = 3".to_string();
+
+        py_doc.toggle_line_comment(1, 2);
+        assert_eq!(py_doc.content, "    # a = 1\n    # b = 2\n\n    c = 3");
+        assert!(py_doc.can_undo());
+
+        py_doc.toggle_line_comment(1, 2);
+        assert_eq!(py_doc.content, "    a = 1\n    b = 2\n\n    c = 3");
+
+        // Rust line comments (// ).
+        let mut rs_doc = DocumentTab::new_untitled("main.rs");
+        rs_doc.path = Some(PathBuf::from("main.rs"));
+        rs_doc.content = "let x = 1;\nlet y = 2;".to_string();
+        rs_doc.toggle_line_comment(1, 2);
+        assert_eq!(rs_doc.content, "// let x = 1;\n// let y = 2;");
+        rs_doc.toggle_line_comment(1, 2);
+        assert_eq!(rs_doc.content, "let x = 1;\nlet y = 2;");
+
+        // Indent & unindent lines.
+        rs_doc.indent_lines(1, 2, 4, false);
+        assert_eq!(rs_doc.content, "    let x = 1;\n    let y = 2;");
+        rs_doc.indent_lines(1, 2, 4, true);
+        assert_eq!(rs_doc.content, "let x = 1;\nlet y = 2;");
+
+        // Smart newline indent for Python & Rust.
+        let py_src = "    if ok:  # check";
+        assert_eq!(
+            DocumentTab::smart_newline_indent(py_src, py_src.chars().count(), 4, true),
+            "\n        "
+        );
+        let py_plain = "    x = 1";
+        assert_eq!(
+            DocumentTab::smart_newline_indent(py_plain, py_plain.chars().count(), 4, true),
+            "\n    "
+        );
+        let rs_src = "  fn demo() {";
+        assert_eq!(
+            DocumentTab::smart_newline_indent(rs_src, rs_src.chars().count(), 4, false),
+            "\n      "
+        );
+
+        // Auto-pair closing characters.
+        assert_eq!(DocumentTab::auto_pair_closing('('), Some(')'));
+        assert_eq!(DocumentTab::auto_pair_closing('['), Some(']'));
+        assert_eq!(DocumentTab::auto_pair_closing('{'), Some('}'));
+        assert_eq!(DocumentTab::auto_pair_closing('"'), Some('"'));
+        assert_eq!(DocumentTab::auto_pair_closing('\''), Some('\''));
+        assert_eq!(DocumentTab::auto_pair_closing('a'), None);
+    }
+
+    #[test]
+    fn test_conditional_breakpoints_and_path_sync() {
+        let dir = make_temp_dir("cond_bp");
+        let sub = dir.join("pkg");
+        fs::create_dir_all(&sub).unwrap();
+        let file = sub.join("a.py");
+        fs::write(&file, "x = 1\ny = 2\n").unwrap();
+
+        let mut state = EditorState::new();
+        state.open_file(file.clone()).unwrap();
+
+        // Set conditional breakpoint directly.
+        state.set_breakpoint_condition(&file, 2, Some("  i == 4  ".to_string()));
+        assert!(state.has_breakpoint(&file, 2));
+        assert_eq!(state.breakpoint_condition(&file, 2), Some("i == 4"));
+        let all = state.all_breakpoints();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].condition.as_deref(), Some("i == 4"));
+
+        // Clearing condition keeps breakpoint unconditional.
+        state.set_breakpoint_condition(&file, 2, Some("   ".to_string()));
+        assert!(state.has_breakpoint(&file, 2));
+        assert_eq!(state.breakpoint_condition(&file, 2), None);
+
+        // Rename updates tab path, title, and breakpoints.
+        let renamed = sub.join("b.py");
+        fs::rename(&file, &renamed).unwrap();
+        state.update_path_after_rename(&file, &renamed);
+        assert_eq!(state.tabs[0].title, "b.py");
+        assert_eq!(state.tabs[0].path, Some(normalize_path(&renamed)));
+        assert!(state.has_breakpoint(&renamed, 2));
+        assert!(!state.has_breakpoint(&file, 2));
+
+        // Closing tabs under removed folder closes tab and removes breakpoints.
+        state.close_tabs_under_path(&sub);
+        assert!(state.tabs.is_empty());
+        assert!(state.all_breakpoints().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

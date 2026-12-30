@@ -2,6 +2,7 @@ pub mod code_view;
 pub mod debug_panel;
 pub mod git_panel;
 pub mod icons;
+pub mod quick_open;
 pub mod settings_modal;
 pub mod sidebar;
 pub mod status_bar;

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -7,7 +7,7 @@ use std::process::Command;
 use std::os::windows::process::CommandExt;
 
 use crate::editor::normalize_path;
-use crate::types::{DefinitionLocation, HoverInfo, SymbolKind};
+use crate::types::{CompletionItem, DefinitionLocation, HoverInfo, SymbolKind};
 use crate::workspace::is_likely_binary;
 
 /// Windows flag to suppress stray console windows when querying Python `sys.path`.
@@ -384,6 +384,412 @@ impl CodeIntel {
         }
 
         None
+    }
+
+    /// Computes up to 14 ranked autocomplete suggestions at `(line_1based, col_0based_chars)`.
+    /// Returns `(replace_start_col, replace_end_col, items)` where columns are 0-based char indices on `line_1based`.
+    pub fn complete(
+        &mut self,
+        current_file: Option<&Path>,
+        content: &str,
+        line_1based: usize,
+        col_0based_chars: usize,
+    ) -> Option<(usize, usize, Vec<CompletionItem>)> {
+        const MAX_COMPLETIONS: usize = 14;
+
+        if line_1based == 0 {
+            return None;
+        }
+        let raw_line = content.split('\n').nth(line_1based - 1)?;
+        let line = raw_line.trim_end_matches('\r');
+        let chars: Vec<char> = line.chars().collect();
+        let col = col_0based_chars.min(chars.len());
+
+        // Do not trigger inside comments or plain string literals.
+        if col > 0 && is_in_comment_or_string(&chars, col - 1) {
+            return None;
+        }
+
+        // Scan backward from `col` to get the typed identifier prefix.
+        let mut start = col;
+        while start > 0 && is_ident_char(chars[start - 1]) {
+            start -= 1;
+        }
+        let prefix: String = chars[start..col].iter().collect();
+
+        // Check if preceded by `.` (member completion like `self.` or `mod.cal`).
+        let member_qualifier = if start > 0 && chars[start - 1] == '.' {
+            let dot_pos = start - 1;
+            let mut q_start = dot_pos;
+            while q_start > 0 && (is_ident_char(chars[q_start - 1]) || chars[q_start - 1] == '.') {
+                q_start -= 1;
+            }
+            let q: String = chars[q_start..dot_pos].iter().collect();
+            let q_trimmed = q.trim_matches('.').to_string();
+            if q_trimmed.is_empty() {
+                None
+            } else {
+                Some(q_trimmed)
+            }
+        } else {
+            None
+        };
+
+        let lang = current_file
+            .and_then(detect_lang)
+            .unwrap_or(FileLang::Python);
+        let norm_file = current_file.map(normalize_path);
+        let cur_idx = parse_file_index(
+            norm_file
+                .as_deref()
+                .unwrap_or_else(|| Path::new("<untitled>")),
+            content,
+            lang,
+        );
+
+        let mut candidates: Vec<(u8, CompletionItem)> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+
+        if let Some(qualifier) = member_qualifier {
+            self.collect_member_completions(
+                norm_file.as_deref(),
+                &cur_idx,
+                line_1based,
+                &qualifier,
+                &prefix,
+                &mut seen,
+                &mut candidates,
+            );
+        } else {
+            if prefix.is_empty() {
+                return None;
+            }
+            self.collect_general_completions(
+                norm_file.as_deref(),
+                &cur_idx,
+                line_1based,
+                &prefix,
+                &mut seen,
+                &mut candidates,
+            );
+        }
+
+        if candidates.is_empty() {
+            return None;
+        }
+
+        let prefix_lower = prefix.to_lowercase();
+        candidates.sort_by(|a, b| {
+            let a_match = completion_match_rank(&a.1.label, &prefix, &prefix_lower);
+            let b_match = completion_match_rank(&b.1.label, &prefix, &prefix_lower);
+            b_match
+                .cmp(&a_match)
+                .then_with(|| b.0.cmp(&a.0))
+                .then_with(|| a.1.label.len().cmp(&b.1.label.len()))
+                .then_with(|| a.1.label.to_lowercase().cmp(&b.1.label.to_lowercase()))
+        });
+        candidates.truncate(MAX_COMPLETIONS);
+
+        let items = candidates.into_iter().map(|(_, item)| item).collect();
+        Some((start, col, items))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_member_completions(
+        &mut self,
+        current_file: Option<&Path>,
+        cur_idx: &FileIndex,
+        line_1based: usize,
+        qualifier: &str,
+        prefix: &str,
+        seen: &mut HashSet<String>,
+        out: &mut Vec<(u8, CompletionItem)>,
+    ) {
+        let prefix_lower = prefix.to_lowercase();
+
+        // 1. `self.` / `cls.` -> methods & attributes of the enclosing class.
+        if cur_idx.lang == FileLang::Python && (qualifier == "self" || qualifier == "cls") {
+            if let Some(enclosing_class) = find_enclosing_class(cur_idx, line_1based) {
+                for sym in &cur_idx.symbols {
+                    if sym.parent_class.as_deref() == Some(enclosing_class.as_str())
+                        && matches_completion_prefix(&sym.name, &prefix_lower)
+                    {
+                        push_completion(
+                            seen,
+                            out,
+                            9,
+                            CompletionItem {
+                                label: sym.name.clone(),
+                                kind: sym.kind,
+                                detail: sym.signature.clone(),
+                                insert_text: sym.name.clone(),
+                            },
+                        );
+                    }
+                }
+            }
+            return;
+        }
+
+        if cur_idx.lang != FileLang::Python {
+            return;
+        }
+
+        // 2. Imported module or alias (`alias.` / `mod.`).
+        let first_seg = qualifier.split('.').next().unwrap_or(qualifier);
+        let rest_segs = qualifier
+            .strip_prefix(first_seg)
+            .and_then(|s| s.strip_prefix('.'));
+
+        if let Some(imp) = cur_idx
+            .imports
+            .iter()
+            .rev()
+            .find(|imp| imp.local_name == qualifier || imp.local_name == first_seg)
+        {
+            let mut base_mod = match &imp.symbol_name {
+                Some(sym) => {
+                    if imp.module_path.is_empty() {
+                        sym.clone()
+                    } else {
+                        format!("{}.{}", imp.module_path, sym)
+                    }
+                }
+                None => imp.module_path.clone(),
+            };
+            if imp.local_name == first_seg {
+                if let Some(rest) = rest_segs {
+                    if !rest.is_empty() {
+                        base_mod = format!("{base_mod}.{rest}");
+                    }
+                }
+            }
+
+            if let Some(target_file) =
+                self.resolve_python_module_path(current_file, &base_mod, imp.relative_dots)
+            {
+                let syms: Vec<SymbolEntry> = self
+                    .ensure_file_indexed(&target_file)
+                    .map(|idx| idx.symbols.clone())
+                    .unwrap_or_default();
+                for sym in syms {
+                    if sym.parent_class.is_none()
+                        && sym.kind != SymbolKind::Parameter
+                        && !sym.name.starts_with("__")
+                        && matches_completion_prefix(&sym.name, &prefix_lower)
+                    {
+                        push_completion(
+                            seen,
+                            out,
+                            8,
+                            CompletionItem {
+                                label: sym.name.clone(),
+                                kind: sym.kind,
+                                detail: sym.signature,
+                                insert_text: sym.name,
+                            },
+                        );
+                    }
+                }
+                return;
+            }
+
+            // Imported class (`from pkg import MyClass; MyClass.`)
+            if let Some(class_name) = &imp.symbol_name {
+                if let Some(target_file) = self.resolve_python_module_path(
+                    current_file,
+                    &imp.module_path,
+                    imp.relative_dots,
+                ) {
+                    let syms: Vec<SymbolEntry> = self
+                        .ensure_file_indexed(&target_file)
+                        .map(|idx| idx.symbols.clone())
+                        .unwrap_or_default();
+                    for sym in syms {
+                        if sym.parent_class.as_deref() == Some(class_name.as_str())
+                            && matches_completion_prefix(&sym.name, &prefix_lower)
+                        {
+                            push_completion(
+                                seen,
+                                out,
+                                8,
+                                CompletionItem {
+                                    label: sym.name.clone(),
+                                    kind: sym.kind,
+                                    detail: sym.signature,
+                                    insert_text: sym.name,
+                                },
+                            );
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+
+        // 3. Same-file class or inferred instance (`MyClass.` or `calc.`).
+        let class_name = if cur_idx
+            .symbols
+            .iter()
+            .any(|s| s.kind == SymbolKind::Class && s.name == qualifier)
+        {
+            Some(qualifier.to_string())
+        } else {
+            infer_local_class_type(cur_idx, qualifier)
+        };
+
+        if let Some(cls) = class_name {
+            for sym in &cur_idx.symbols {
+                if sym.parent_class.as_deref() == Some(cls.as_str())
+                    && matches_completion_prefix(&sym.name, &prefix_lower)
+                {
+                    push_completion(
+                        seen,
+                        out,
+                        8,
+                        CompletionItem {
+                            label: sym.name.clone(),
+                            kind: sym.kind,
+                            detail: sym.signature.clone(),
+                            insert_text: sym.name.clone(),
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    fn collect_general_completions(
+        &self,
+        current_file: Option<&Path>,
+        cur_idx: &FileIndex,
+        line_1based: usize,
+        prefix: &str,
+        seen: &mut HashSet<String>,
+        out: &mut Vec<(u8, CompletionItem)>,
+    ) {
+        let prefix_lower = prefix.to_lowercase();
+
+        // 1. Same-file parameters in enclosing function + local/top-level symbols.
+        let enclosing_fn = cur_idx
+            .symbols
+            .iter()
+            .filter(|s| {
+                matches!(s.kind, SymbolKind::Function | SymbolKind::Method)
+                    && s.line <= line_1based
+                    && line_1based < s.scope_end_line
+            })
+            .max_by_key(|s| s.line);
+
+        for sym in &cur_idx.symbols {
+            if !matches_completion_prefix(&sym.name, &prefix_lower) {
+                continue;
+            }
+            if sym.kind == SymbolKind::Parameter {
+                let in_scope = enclosing_fn
+                    .map(|f| sym.line >= f.line && sym.line < f.scope_end_line)
+                    .unwrap_or(false);
+                if !in_scope {
+                    continue;
+                }
+            }
+            if sym.kind == SymbolKind::Method && sym.parent_class.is_some() {
+                continue;
+            }
+            push_completion(
+                seen,
+                out,
+                8,
+                CompletionItem {
+                    label: sym.name.clone(),
+                    kind: sym.kind,
+                    detail: sym.signature.clone(),
+                    insert_text: sym.name.clone(),
+                },
+            );
+        }
+
+        // 2. Imported local names in current file.
+        for imp in &cur_idx.imports {
+            if !matches_completion_prefix(&imp.local_name, &prefix_lower) {
+                continue;
+            }
+            let detail = match &imp.symbol_name {
+                Some(sym) => format!("from {} import {sym}", imp.module_path),
+                None => format!("import {}", imp.module_path),
+            };
+            push_completion(
+                seen,
+                out,
+                7,
+                CompletionItem {
+                    label: imp.local_name.clone(),
+                    kind: SymbolKind::Import,
+                    detail,
+                    insert_text: imp.local_name.clone(),
+                },
+            );
+        }
+
+        // 3. Workspace symbols of the same language.
+        for (path, idx) in &self.files {
+            if idx.lang != cur_idx.lang || current_file == Some(path.as_path()) {
+                continue;
+            }
+            for sym in &idx.symbols {
+                if sym.kind == SymbolKind::Parameter
+                    || (sym.kind == SymbolKind::Method && sym.parent_class.is_some())
+                    || !matches_completion_prefix(&sym.name, &prefix_lower)
+                {
+                    continue;
+                }
+                push_completion(
+                    seen,
+                    out,
+                    5,
+                    CompletionItem {
+                        label: sym.name.clone(),
+                        kind: sym.kind,
+                        detail: sym.signature.clone(),
+                        insert_text: sym.name.clone(),
+                    },
+                );
+            }
+        }
+
+        // 4. Language keywords & Python builtins.
+        if cur_idx.lang == FileLang::Python {
+            for kw in COMPLETION_PYTHON_KEYWORDS {
+                if matches_completion_prefix(kw, &prefix_lower) {
+                    push_completion(
+                        seen,
+                        out,
+                        4,
+                        CompletionItem {
+                            label: (*kw).to_string(),
+                            kind: SymbolKind::Const,
+                            detail: "Python 关键字".to_string(),
+                            insert_text: (*kw).to_string(),
+                        },
+                    );
+                }
+            }
+            for builtin in PYTHON_BUILTINS {
+                if matches_completion_prefix(builtin.name, &prefix_lower) {
+                    push_completion(
+                        seen,
+                        out,
+                        4,
+                        CompletionItem {
+                            label: builtin.name.to_string(),
+                            kind: SymbolKind::Builtin,
+                            detail: builtin.signature.to_string(),
+                            insert_text: builtin.name.to_string(),
+                        },
+                    );
+                }
+            }
+        }
     }
 
     fn resolve_symbol_internal(
@@ -2240,6 +2646,43 @@ fn lookup_python_builtin(name: &str) -> Option<&'static BuiltinDoc> {
     PYTHON_BUILTINS.iter().find(|b| b.name == name)
 }
 
+const COMPLETION_PYTHON_KEYWORDS: &[&str] = &[
+    "def", "class", "return", "import", "from", "async", "await", "with", "try", "except",
+    "finally", "elif", "else", "for", "while", "yield", "lambda", "True", "False", "None",
+    "pass", "raise", "assert",
+];
+
+fn matches_completion_prefix(label: &str, prefix_lower: &str) -> bool {
+    if prefix_lower.is_empty() {
+        return true;
+    }
+    label.to_lowercase().contains(prefix_lower)
+}
+
+fn completion_match_rank(label: &str, prefix: &str, prefix_lower: &str) -> u8 {
+    if prefix.is_empty() {
+        return 1;
+    }
+    if label.starts_with(prefix) {
+        3
+    } else if label.to_lowercase().starts_with(prefix_lower) {
+        2
+    } else {
+        1
+    }
+}
+
+fn push_completion(
+    seen: &mut HashSet<String>,
+    out: &mut Vec<(u8, CompletionItem)>,
+    source_priority: u8,
+    item: CompletionItem,
+) {
+    if seen.insert(item.label.clone()) {
+        out.push((source_priority, item));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2455,6 +2898,76 @@ y = h.calc(5, 6)
             .to_string_lossy()
             .to_ascii_lowercase()
             .contains("debugpy"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_autocomplete_same_file_self_imported_and_builtins() {
+        let dir = make_temp_dir("complete");
+        let pkg = dir.join("mypkg");
+        fs::create_dir_all(&pkg).unwrap();
+        fs::write(pkg.join("__init__.py"), "").unwrap();
+        fs::write(
+            pkg.join("math_ops.py"),
+            "def compute_sum(a: int, b: int) -> int:\n    return a + b\n\ndef compute_prod(a: int, b: int) -> int:\n    return a * b\n",
+        )
+        .unwrap();
+
+        let main_file = dir.join("main.py");
+        let code = r#"import mypkg.math_ops as ops
+
+def helper_greet(name: str) -> str:
+    return f"hi {name}"
+
+class Worker:
+    def run_task(self) -> None:
+        self.
+        hel
+        ops.com
+        ret
+        pri
+"#;
+        fs::write(&main_file, code).unwrap();
+
+        let mut intel = CodeIntel::new();
+        intel.index_workspace(&dir);
+
+        // 1. `self.` completion inside Worker -> suggests `run_task`.
+        let (s1, e1, self_items) = intel
+            .complete(Some(&main_file), code, 8, 13)
+            .expect("self. completions");
+        assert_eq!((s1, e1), (13, 13));
+        assert!(self_items.iter().any(|i| i.label == "run_task"));
+
+        // 2. Same-file prefix `hel` -> suggests `helper_greet`.
+        let (s2, e2, local_items) = intel
+            .complete(Some(&main_file), code, 9, 11)
+            .expect("local completions");
+        assert_eq!((s2, e2), (8, 11));
+        assert!(local_items.iter().any(|i| i.label == "helper_greet"));
+
+        // 3. Imported module alias `ops.com` -> suggests `compute_sum` and `compute_prod`.
+        let (s3, e3, mod_items) = intel
+            .complete(Some(&main_file), code, 10, 15)
+            .expect("ops.com completions");
+        assert_eq!((s3, e3), (12, 15));
+        assert!(mod_items.iter().any(|i| i.label == "compute_sum"));
+        assert!(mod_items.iter().any(|i| i.label == "compute_prod"));
+
+        // 4. Keyword `ret` -> suggests `return`.
+        let (_, _, kw_items) = intel
+            .complete(Some(&main_file), code, 11, 11)
+            .expect("keyword completions");
+        assert!(kw_items.iter().any(|i| i.label == "return"));
+
+        // 5. Builtin `pri` -> suggests `print`.
+        let (_, _, bi_items) = intel
+            .complete(Some(&main_file), code, 12, 11)
+            .expect("builtin completions");
+        assert!(bi_items
+            .iter()
+            .any(|i| i.label == "print" && i.kind == SymbolKind::Builtin));
 
         let _ = fs::remove_dir_all(&dir);
     }

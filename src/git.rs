@@ -184,11 +184,19 @@ impl GitClient {
 
         let (remote_name, remote_url) = Self::detect_remote(&root);
         let stashes = Self::list_stashes(&root);
+        let mut branches = Self::list_branches(&root);
+        if !branch.is_empty() && !branch.starts_with("HEAD") {
+            if let Some(pos) = branches.iter().position(|b| b == &branch) {
+                let current = branches.remove(pos);
+                branches.insert(0, current);
+            }
+        }
 
         GitRepoSnapshot {
             is_repo: true,
             root: Some(root),
             branch,
+            branches,
             ahead,
             behind,
             remote_name,
@@ -338,6 +346,62 @@ impl GitClient {
             })
         } else {
             Err(error_or_default(&out, "git pull failed"))
+        }
+    }
+
+    /// Lists local Git branches (`git branch --format=%(refname:short)`), sorted alphabetically.
+    pub fn list_branches(repo_root: &Path) -> Vec<String> {
+        let Ok(out) = run_git(repo_root, &["branch", "--format=%(refname:short)"]) else {
+            return Vec::new();
+        };
+        if !out.success {
+            return Vec::new();
+        }
+        let mut branches: Vec<String> = out
+            .stdout
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        branches.sort();
+        branches.dedup();
+        branches
+    }
+
+    /// Switches the working tree to an existing branch (`git checkout <branch>`).
+    pub fn checkout_branch(repo_root: &Path, branch: &str) -> Result<String, String> {
+        let name = branch.trim();
+        if name.is_empty() {
+            return Err("分支名不能为空。".to_string());
+        }
+        if name.chars().any(char::is_whitespace) {
+            return Err("分支名不能包含空白字符。".to_string());
+        }
+
+        let out = run_git(repo_root, &["checkout", name])?;
+        if out.success {
+            Ok(format!("已切换到分支 {name}"))
+        } else {
+            Err(error_or_default(&out, &format!("切换到分支 {name} 失败")))
+        }
+    }
+
+    /// Creates a new branch at HEAD and checks it out (`git checkout -b <branch>`).
+    pub fn create_branch(repo_root: &Path, branch: &str) -> Result<String, String> {
+        let name = branch.trim();
+        if name.is_empty() {
+            return Err("新分支名不能为空。".to_string());
+        }
+        if name.chars().any(char::is_whitespace) {
+            return Err("新分支名不能包含空白字符。".to_string());
+        }
+
+        let out = run_git(repo_root, &["checkout", "-b", name])?;
+        if out.success {
+            Ok(format!("已创建并切换到分支 {name}"))
+        } else {
+            Err(error_or_default(&out, &format!("创建分支 {name} 失败")))
         }
     }
 
@@ -747,6 +811,18 @@ impl GitWorker {
     pub fn request_set_remote_url(&self, repo_root: PathBuf, remote_name: String, new_url: String) {
         self.spawn_mutating_action("set_remote_url", repo_root, move |root| {
             GitClient::set_remote_url(root, &remote_name, &new_url)
+        });
+    }
+
+    pub fn request_checkout_branch(&self, repo_root: PathBuf, branch: String) {
+        self.spawn_mutating_action("checkout_branch", repo_root, move |root| {
+            GitClient::checkout_branch(root, &branch)
+        });
+    }
+
+    pub fn request_create_branch(&self, repo_root: PathBuf, branch: String) {
+        self.spawn_mutating_action("create_branch", repo_root, move |root| {
+            GitClient::create_branch(root, &branch)
         });
     }
 
@@ -1659,5 +1735,62 @@ mod tests {
         let snap2 = GitClient::snapshot(repo);
         assert_eq!(snap2.remote_name, "origin");
         assert_eq!(snap2.remote_url, "git@example.com:b.git");
+    }
+
+    #[test]
+    fn test_branch_list_create_and_switch() {
+        let dir = TempDirGuard::new("branches");
+        let repo = dir.path();
+
+        assert!(run_git(repo, &["init"]).unwrap().success);
+        assert!(run_git(repo, &["config", "user.name", "LitePy Tester"])
+            .unwrap()
+            .success);
+        assert!(
+            run_git(repo, &["config", "user.email", "tester@litepy.local"])
+                .unwrap()
+                .success
+        );
+        assert!(run_git(repo, &["config", "commit.gpgsign", "false"])
+            .unwrap()
+            .success);
+
+        std::fs::write(repo.join("main.py"), "print('hi')\n").unwrap();
+        GitClient::stage_all(repo).unwrap();
+        GitClient::commit(repo, "initial commit").unwrap();
+
+        let snap0 = GitClient::snapshot(repo);
+        let initial_branch = snap0.branch.clone();
+        assert!(!initial_branch.is_empty());
+        assert!(snap0.branches.contains(&initial_branch));
+
+        // Reject invalid branch names cleanly
+        assert!(GitClient::create_branch(repo, "   ").is_err());
+        assert!(GitClient::create_branch(repo, "bad branch name").is_err());
+        assert!(GitClient::checkout_branch(repo, "").is_err());
+
+        // Create and switch to feat/demo
+        let create_msg =
+            GitClient::create_branch(repo, "feat/demo").expect("create_branch should succeed");
+        assert!(create_msg.contains("已创建并切换到分支 feat/demo"));
+
+        let snap1 = GitClient::snapshot(repo);
+        assert_eq!(snap1.branch, "feat/demo");
+        assert_eq!(snap1.branches.first().map(String::as_str), Some("feat/demo"));
+        assert!(snap1.branches.contains(&initial_branch));
+        assert!(snap1.branches.contains(&"feat/demo".to_string()));
+
+        // Switch back to initial branch
+        let switch_msg = GitClient::checkout_branch(repo, &initial_branch)
+            .expect("checkout_branch should succeed");
+        assert!(switch_msg.contains(&format!("已切换到分支 {initial_branch}")));
+
+        let snap2 = GitClient::snapshot(repo);
+        assert_eq!(snap2.branch, initial_branch);
+        assert_eq!(
+            snap2.branches.first().map(String::as_str),
+            Some(initial_branch.as_str())
+        );
+        assert!(snap2.branches.contains(&"feat/demo".to_string()));
     }
 }

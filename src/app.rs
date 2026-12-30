@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::config::{self, PersistedConfig};
-use crate::dap::{detect_workspace_python, DebugController, RunEvent, ScriptRunner};
+use crate::dap::{
+    detect_workspace_python, split_run_args, DebugController, RunEvent, ScriptRunner,
+};
 use crate::editor::{EditorState, SyntaxHighlighter};
 use crate::git::{set_git_executable, GitTaskResult, GitWorker};
 use crate::intel::CodeIntel;
@@ -19,11 +21,39 @@ use crate::ui::code_view::{self, CodeViewAction, CodeViewState, DiffView};
 use crate::ui::debug_panel::{self, DebugPanelAction, DebugPanelState, DebugPanelTab};
 use crate::ui::git_panel::GitPanelAction;
 use crate::ui::icons::{self, Icon, MascotMood};
+use crate::ui::quick_open::{self, GoToLineState, QuickOpenState};
 use crate::ui::settings_modal::{self, SettingsModalState};
 use crate::ui::sidebar::{self, SidebarAction, SidebarState, SidebarTab};
 use crate::ui::status_bar::{self, StatusBarAction, StatusBarInfo};
 use crate::ui::theme::{self, ThemeKind, ThemePalette};
 use crate::workspace::Workspace;
+
+#[derive(Debug, Clone)]
+enum FileOpDialog {
+    CreateFile { parent_dir: PathBuf, input: String },
+    CreateFolder { parent_dir: PathBuf, input: String },
+    Rename { path: PathBuf, input: String },
+    Delete { path: PathBuf, is_dir: bool },
+}
+
+#[derive(Debug, Clone)]
+enum PendingCloseAction {
+    Tab(usize),
+    OtherTabs(usize),
+    TabsToRight(usize),
+    AllTabs,
+    Window,
+}
+
+#[derive(Debug, Clone)]
+struct ConditionalBpEditor {
+    file: PathBuf,
+    line: usize,
+    pos: Pos2,
+    input: String,
+    focus_next: bool,
+    just_opened: bool,
+}
 
 pub struct LitePyApp {
     settings: AppSettings,
@@ -57,6 +87,15 @@ pub struct LitePyApp {
     sidebar: SidebarState,
     code_view: CodeViewState,
     debug_panel: DebugPanelState,
+    quick_open: QuickOpenState,
+    goto_line: GoToLineState,
+    file_op_dialog: Option<FileOpDialog>,
+    file_op_focus_next: bool,
+    file_op_just_opened: bool,
+    pending_close: Option<PendingCloseAction>,
+    pending_close_just_opened: bool,
+    allow_window_close: bool,
+    cond_bp_editor: Option<ConditionalBpEditor>,
 
     memory_mb: f64,
     last_mem_refresh: Instant,
@@ -66,6 +105,7 @@ pub struct LitePyApp {
 impl LitePyApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial_dir: Option<PathBuf>) -> Self {
         crate::fonts::configure_fonts(&cc.egui_ctx);
+        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let cfg = config::load_config();
         let theme_kind = ThemeKind::from_key(&cfg.ui_theme).unwrap_or(ThemeKind::StrawberryMilk);
         let palette = theme_kind.palette();
@@ -83,11 +123,13 @@ impl LitePyApp {
         let settings = AppSettings {
             python_path: cfg.python_path,
             git_path: cfg.git_path,
-            font_size: cfg.font_size.clamp(11.0, 24.0),
+            font_size: cfg.font_size.clamp(10.0, 28.0),
             tab_size: match cfg.tab_size {
                 2 | 4 | 8 => cfg.tab_size,
                 _ => 4,
             },
+            run_args: cfg.run_args,
+            load_dotenv: cfg.load_dotenv,
         };
 
         set_git_executable(&settings.git_path);
@@ -98,6 +140,8 @@ impl LitePyApp {
         };
 
         let saved_last_folder = cfg.last_folder.clone();
+        let saved_open_tabs = cfg.last_open_tabs.clone();
+        let saved_active_tab = cfg.last_active_tab.clone();
         let reopen_last = cfg.reopen_last_folder;
 
         let mut intel = CodeIntel::new();
@@ -134,6 +178,15 @@ impl LitePyApp {
             sidebar: SidebarState::default(),
             code_view: CodeViewState::default(),
             debug_panel: DebugPanelState::default(),
+            quick_open: QuickOpenState::default(),
+            goto_line: GoToLineState::default(),
+            file_op_dialog: None,
+            file_op_focus_next: false,
+            file_op_just_opened: false,
+            pending_close: None,
+            pending_close_just_opened: false,
+            allow_window_close: false,
+            cond_bp_editor: None,
             memory_mb: current_process_memory_mb(),
             last_mem_refresh: Instant::now(),
             status_toast: None,
@@ -154,11 +207,28 @@ impl LitePyApp {
                         app.intel.update_buffer(p, &doc.content);
                     }
                 }
+                app.save_persisted_config();
             }
         } else if !force_empty && reopen_last {
             if let Some(dir) = saved_last_folder {
                 if dir.is_dir() {
                     app.open_workspace(dir);
+                    // Restore previously open tabs from last session
+                    for tab_path in saved_open_tabs {
+                        if tab_path.is_file() && app.editor.open_file(tab_path).is_ok() {
+                            if let Some(doc) = app.editor.active_doc() {
+                                if let Some(p) = &doc.path {
+                                    app.intel.update_buffer(p, &doc.content);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(active_p) = saved_active_tab {
+                        if active_p.is_file() {
+                            let _ = app.editor.open_file(active_p);
+                        }
+                    }
+                    app.save_persisted_config();
                 }
             }
         }
@@ -172,6 +242,13 @@ impl LitePyApp {
             .selected_syntax_theme
             .clone()
             .unwrap_or_else(|| self.theme_kind.syntax_theme_name().to_string());
+        let last_open_tabs: Vec<PathBuf> = self
+            .editor
+            .tabs
+            .iter()
+            .filter_map(|t| t.path.clone())
+            .collect();
+        let last_active_tab = self.editor.active_doc().and_then(|d| d.path.clone());
         let cfg = PersistedConfig {
             last_folder: self.last_folder.clone(),
             reopen_last_folder: self.reopen_last_folder,
@@ -182,6 +259,10 @@ impl LitePyApp {
             git_path: self.settings.git_path.clone(),
             font_size: self.settings.font_size,
             tab_size: self.settings.tab_size,
+            run_args: self.settings.run_args.clone(),
+            load_dotenv: self.settings.load_dotenv,
+            last_open_tabs,
+            last_active_tab,
         };
         let _ = config::save_config(&cfg);
     }
@@ -310,6 +391,7 @@ impl LitePyApp {
                     self.code_view.pending_scroll_to_line = Some(target);
                     self.code_view.pending_cursor_char_idx = Some(char_idx);
                 }
+                self.save_persisted_config();
             }
             Err(err) => self.set_toast(err),
         }
@@ -418,6 +500,7 @@ impl LitePyApp {
                         self.intel.update_buffer(p, &doc.content);
                     }
                 }
+                self.save_persisted_config();
                 self.set_toast("已保存");
                 if let Some(ws) = &mut self.workspace {
                     let _ = ws.refresh();
@@ -502,10 +585,14 @@ impl LitePyApp {
             format!("[RUN] 运行 {} ({})", script_name, self.settings.python_path),
         );
 
-        if let Err(err) = self
-            .runner
-            .start_python(&self.settings.python_path, &script_path, &cwd)
-        {
+        let parsed_args = split_run_args(&self.settings.run_args);
+        if let Err(err) = self.runner.start_python(
+            &self.settings.python_path,
+            &script_path,
+            &cwd,
+            &parsed_args,
+            self.settings.load_dotenv,
+        ) {
             self.had_recent_error = true;
             self.debug_panel.push_console("error", err.clone());
             self.set_toast(err);
@@ -557,12 +644,15 @@ impl LitePyApp {
             ),
         );
 
+        let parsed_args = split_run_args(&self.settings.run_args);
         if let Err(err) = self.debug.start_python(
             &self.settings.python_path,
             &script_path,
             &cwd,
             &breakpoints,
             self.stop_on_entry,
+            &parsed_args,
+            self.settings.load_dotenv,
         ) {
             self.had_recent_error = true;
             self.debug_panel.push_console("error", err.clone());
@@ -596,7 +686,13 @@ impl LitePyApp {
                 GitTaskResult::Action { action, result } => {
                     let should_reload_tabs = matches!(
                         action.as_str(),
-                        "pull" | "pull_keep_local" | "stash_save" | "stash_pop" | "discard"
+                        "pull"
+                            | "pull_keep_local"
+                            | "stash_save"
+                            | "stash_pop"
+                            | "discard"
+                            | "checkout_branch"
+                            | "create_branch"
                     );
                     match result {
                         Ok(msg) => {
@@ -669,17 +765,26 @@ impl LitePyApp {
 
         for ev in self.terminal.poll_events() {
             match ev {
-                TerminalEvent::Started { cwd } => {
+                TerminalEvent::Started { cwd, is_pty } => {
                     self.debug_panel.terminal_cwd_display = cwd.display().to_string();
+                    if is_pty {
+                        self.debug_panel.push_terminal(
+                            "system",
+                            format!("[ConPTY 终端已就绪: {}]", cwd.display()),
+                        );
+                    }
                 }
                 TerminalEvent::CwdChanged(cwd) => {
                     self.debug_panel.terminal_cwd_display = cwd.display().to_string();
                 }
-                TerminalEvent::Output { is_stderr, text } => {
-                    self.debug_panel.push_terminal(
-                        if is_stderr { "stderr" } else { "stdout" },
-                        text,
-                    );
+                TerminalEvent::Output {
+                    is_stderr,
+                    text,
+                    spans,
+                    replace_last,
+                } => {
+                    self.debug_panel
+                        .push_terminal_ansi(is_stderr, text, spans, replace_last);
                 }
                 TerminalEvent::Exited(code) => {
                     let msg = match code {
@@ -760,24 +865,95 @@ impl LitePyApp {
     }
 
     fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
-        let (ctrl_f5, f5, shift_f5, f10, f11, shift_f11, f12, alt_left, alt_right, ctrl_backtick) =
-            ctx.input(|i| {
-                let cf5 = i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::F5);
-                let f5 = !i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::F5);
-                let sf5 = i.key_pressed(egui::Key::F5) && i.modifiers.shift;
-                let f10 = i.key_pressed(egui::Key::F10);
-                let f11 = i.key_pressed(egui::Key::F11) && !i.modifiers.shift;
-                let sf11 = i.key_pressed(egui::Key::F11) && i.modifiers.shift;
-                let f12 = i.key_pressed(egui::Key::F12);
-                let al = i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft);
-                let ar = i.modifiers.alt && i.key_pressed(egui::Key::ArrowRight);
-                let cb = i.modifiers.ctrl && i.key_pressed(egui::Key::Backtick);
-                (cf5, f5, sf5, f10, f11, sf11, f12, al, ar, cb)
-            });
+        let (
+            ctrl_f5,
+            f5,
+            shift_f5,
+            f10,
+            f11,
+            shift_f11,
+            f12,
+            alt_left,
+            alt_right,
+            ctrl_backtick,
+            ctrl_p,
+            ctrl_g,
+            ctrl_w,
+            zoom_delta,
+        ) = ctx.input(|i| {
+            let cf5 = i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::F5);
+            let f5 = !i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::F5);
+            let sf5 = i.key_pressed(egui::Key::F5) && i.modifiers.shift;
+            let f10 = i.key_pressed(egui::Key::F10);
+            let f11 = i.key_pressed(egui::Key::F11) && !i.modifiers.shift;
+            let sf11 = i.key_pressed(egui::Key::F11) && i.modifiers.shift;
+            let f12 = i.key_pressed(egui::Key::F12);
+            let al = i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft);
+            let ar = i.modifiers.alt && i.key_pressed(egui::Key::ArrowRight);
+            let cb = i.modifiers.ctrl && i.key_pressed(egui::Key::Backtick);
+            let cp = i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::P);
+            let cg = i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::G);
+            let cw = i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::W);
+            let mut zd = 0.0_f32;
+            let zoom_f = i.zoom_delta();
+            if (zoom_f - 1.0).abs() > 0.01 {
+                zd += if zoom_f > 1.0 { 1.0 } else { -1.0 };
+            }
+            if i.modifiers.ctrl {
+                if i.key_pressed(egui::Key::Equals) || i.key_pressed(egui::Key::Plus) {
+                    zd += 1.0;
+                }
+                if i.key_pressed(egui::Key::Minus) {
+                    zd -= 1.0;
+                }
+                if zd.abs() < 0.1 && i.raw_scroll_delta.y.abs() > 1.0 {
+                    zd += if i.raw_scroll_delta.y > 0.0 { 1.0 } else { -1.0 };
+                }
+            }
+            (cf5, f5, sf5, f10, f11, sf11, f12, al, ar, cb, cp, cg, cw, zd)
+        });
+
+        if zoom_delta.abs() > 0.1 {
+            let new_size = (self.settings.font_size + zoom_delta).clamp(10.0, 28.0);
+            if (new_size - self.settings.font_size).abs() > 0.01 {
+                self.settings.font_size = new_size;
+                self.save_persisted_config();
+                self.set_toast(format!("代码字号: {} px", new_size as i32));
+            }
+        }
+
+        let any_modal_open = self.settings_modal.open
+            || self.pending_open_folder.is_some()
+            || self.file_op_dialog.is_some()
+            || self.pending_close.is_some()
+            || self.cond_bp_editor.is_some();
 
         let is_paused = matches!(self.debug.state(), DebugState::Paused { .. });
 
-        if ctrl_backtick {
+        if ctrl_p && !any_modal_open {
+            self.quick_open.open = !self.quick_open.open;
+            if self.quick_open.open {
+                self.quick_open.just_opened = true;
+                self.quick_open.query.clear();
+                self.quick_open.selected_idx = 0;
+                self.quick_open.focus_input_next_frame = true;
+                self.goto_line.open = false;
+            }
+        } else if ctrl_g && !any_modal_open {
+            if self.editor.active_doc().is_some() {
+                self.goto_line.open = !self.goto_line.open;
+                if self.goto_line.open {
+                    self.goto_line.just_opened = true;
+                    self.goto_line.input.clear();
+                    self.goto_line.focus_input_next_frame = true;
+                    self.quick_open.open = false;
+                }
+            }
+        } else if ctrl_w && !any_modal_open && !self.quick_open.open && !self.goto_line.open {
+            if let Some(idx) = self.editor.active_tab {
+                self.request_close_action(ctx, PendingCloseAction::Tab(idx));
+            }
+        } else if ctrl_backtick && !any_modal_open {
             if self.debug_panel.visible && self.debug_panel.active_tab == DebugPanelTab::Terminal {
                 self.debug_panel.visible = false;
             } else {
@@ -1972,6 +2148,57 @@ impl LitePyApp {
             SidebarAction::OpenFileAtLine { path, line } => {
                 self.open_file_at(path, Some(line));
             }
+            SidebarAction::RequestCreateFile { parent_dir } => {
+                self.file_op_dialog = Some(FileOpDialog::CreateFile {
+                    parent_dir,
+                    input: String::new(),
+                });
+                self.file_op_focus_next = true;
+                self.file_op_just_opened = true;
+            }
+            SidebarAction::RequestCreateFolder { parent_dir } => {
+                self.file_op_dialog = Some(FileOpDialog::CreateFolder {
+                    parent_dir,
+                    input: String::new(),
+                });
+                self.file_op_focus_next = true;
+                self.file_op_just_opened = true;
+            }
+            SidebarAction::RequestRename { path } => {
+                let current_name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                self.file_op_dialog = Some(FileOpDialog::Rename {
+                    path,
+                    input: current_name,
+                });
+                self.file_op_focus_next = true;
+                self.file_op_just_opened = true;
+            }
+            SidebarAction::RequestDelete { path, is_dir } => {
+                self.file_op_dialog = Some(FileOpDialog::Delete { path, is_dir });
+                self.file_op_just_opened = true;
+            }
+            SidebarAction::RevealInExplorer { path, is_dir } => {
+                #[cfg(windows)]
+                {
+                    let raw = path.display().to_string();
+                    let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+                    let mut cmd = std::process::Command::new("explorer.exe");
+                    if is_dir {
+                        cmd.arg(clean);
+                    } else {
+                        cmd.arg("/select,").arg(clean);
+                    }
+                    let _ = cmd.spawn();
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = (path, is_dir);
+                }
+            }
             SidebarAction::RunSearch {
                 query,
                 case_sensitive,
@@ -2036,6 +2263,16 @@ impl LitePyApp {
                 self.git_worker
                     .request_set_remote_url(root, remote_name, url);
             }
+            GitPanelAction::CheckoutBranch(branch) => {
+                let _ = self.editor.save_all();
+                self.sidebar.git.busy_label = format!("切换分支 {}…", branch);
+                self.git_worker.request_checkout_branch(root, branch);
+            }
+            GitPanelAction::CreateBranch(branch) => {
+                let _ = self.editor.save_all();
+                self.sidebar.git.busy_label = format!("创建分支 {}…", branch);
+                self.git_worker.request_create_branch(root, branch);
+            }
             GitPanelAction::Commit(msg) => {
                 self.sidebar.git.busy_label = "提交中…".to_string();
                 self.git_worker.request_commit(root, msg);
@@ -2063,28 +2300,108 @@ impl LitePyApp {
         }
     }
 
+    fn sync_live_breakpoints(&self, file: &Path) {
+        if self.is_debug_active() {
+            let detailed = self.editor.breakpoints_detailed_for_file(file);
+            self.debug.set_breakpoints_detailed(file, &detailed);
+        }
+    }
+
+    fn dirty_indices_for_close(&self, action: &PendingCloseAction) -> Vec<usize> {
+        match *action {
+            PendingCloseAction::Tab(idx) => self
+                .editor
+                .tabs
+                .get(idx)
+                .filter(|t| t.is_dirty)
+                .map(|_| vec![idx])
+                .unwrap_or_default(),
+            PendingCloseAction::OtherTabs(keep) => self
+                .editor
+                .tabs
+                .iter()
+                .enumerate()
+                .filter(|(i, t)| *i != keep && t.is_dirty)
+                .map(|(i, _)| i)
+                .collect(),
+            PendingCloseAction::TabsToRight(idx) => self
+                .editor
+                .tabs
+                .iter()
+                .enumerate()
+                .filter(|(i, t)| *i > idx && t.is_dirty)
+                .map(|(i, _)| i)
+                .collect(),
+            PendingCloseAction::AllTabs | PendingCloseAction::Window => self
+                .editor
+                .tabs
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t.is_dirty)
+                .map(|(i, _)| i)
+                .collect(),
+        }
+    }
+
+    fn request_close_action(&mut self, ctx: &egui::Context, action: PendingCloseAction) {
+        let dirty = self.dirty_indices_for_close(&action);
+        if dirty.is_empty() {
+            self.execute_close_action(ctx, action);
+        } else {
+            self.pending_close = Some(action);
+            self.pending_close_just_opened = true;
+        }
+    }
+
+    fn execute_close_action(&mut self, ctx: &egui::Context, action: PendingCloseAction) {
+        match action {
+            PendingCloseAction::Tab(idx) => {
+                self.editor.close_tab(idx);
+                self.save_persisted_config();
+            }
+            PendingCloseAction::OtherTabs(idx) => {
+                self.editor.close_other_tabs(idx);
+                self.save_persisted_config();
+                self.set_toast("已关闭其他标签页");
+            }
+            PendingCloseAction::TabsToRight(idx) => {
+                self.editor.close_tabs_to_right(idx);
+                self.save_persisted_config();
+                self.set_toast("已关闭右侧标签页");
+            }
+            PendingCloseAction::AllTabs => {
+                self.editor.close_all_tabs();
+                self.save_persisted_config();
+                self.set_toast("已关闭全部标签页");
+            }
+            PendingCloseAction::Window => {
+                self.save_persisted_config();
+                self.allow_window_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+
     fn handle_code_view_action(&mut self, ctx: &egui::Context, action: CodeViewAction) {
         match action {
             CodeViewAction::SelectTab(idx) => {
                 self.code_view.active_diff = None;
                 if idx < self.editor.tabs.len() {
                     self.editor.active_tab = Some(idx);
+                    self.save_persisted_config();
                 }
             }
             CodeViewAction::CloseTab(idx) => {
-                self.editor.close_tab(idx);
+                self.request_close_action(ctx, PendingCloseAction::Tab(idx));
             }
             CodeViewAction::CloseOtherTabs(idx) => {
-                self.editor.close_other_tabs(idx);
-                self.set_toast("已关闭其他标签页");
+                self.request_close_action(ctx, PendingCloseAction::OtherTabs(idx));
             }
             CodeViewAction::CloseTabsToRight(idx) => {
-                self.editor.close_tabs_to_right(idx);
-                self.set_toast("已关闭右侧标签页");
+                self.request_close_action(ctx, PendingCloseAction::TabsToRight(idx));
             }
             CodeViewAction::CloseAllTabs => {
-                self.editor.close_all_tabs();
-                self.set_toast("已关闭全部标签页");
+                self.request_close_action(ctx, PendingCloseAction::AllTabs);
             }
             CodeViewAction::CopyTabPath(idx) => {
                 if let Some(path) = self.editor.tabs.get(idx).and_then(|t| t.path.as_ref()) {
@@ -2097,10 +2414,22 @@ impl LitePyApp {
             }
             CodeViewAction::ToggleBreakpoint { file, line } => {
                 self.editor.toggle_breakpoint(&file, line);
-                if self.is_debug_active() {
-                    let lines = self.editor.breakpoints_for_file(&file);
-                    self.debug.set_breakpoints(&file, &lines);
-                }
+                self.sync_live_breakpoints(&file);
+            }
+            CodeViewAction::EditBreakpointCondition { file, line, pos } => {
+                let existing = self
+                    .editor
+                    .breakpoint_condition(&file, line)
+                    .unwrap_or("")
+                    .to_string();
+                self.cond_bp_editor = Some(ConditionalBpEditor {
+                    file,
+                    line,
+                    pos,
+                    input: existing,
+                    focus_next: true,
+                    just_opened: true,
+                });
             }
             CodeViewAction::JumpToDefinition(loc) => {
                 self.jump_to_definition(loc);
@@ -2144,10 +2473,22 @@ impl LitePyApp {
             }
             DebugPanelAction::RemoveBreakpoint { file, line } => {
                 self.editor.remove_breakpoint(&file, line);
-                if self.is_debug_active() {
-                    let lines = self.editor.breakpoints_for_file(&file);
-                    self.debug.set_breakpoints(&file, &lines);
-                }
+                self.sync_live_breakpoints(&file);
+            }
+            DebugPanelAction::EditBreakpointCondition { file, line, pos } => {
+                let existing = self
+                    .editor
+                    .breakpoint_condition(&file, line)
+                    .unwrap_or("")
+                    .to_string();
+                self.cond_bp_editor = Some(ConditionalBpEditor {
+                    file,
+                    line,
+                    pos,
+                    input: existing,
+                    focus_next: true,
+                    just_opened: true,
+                });
             }
             DebugPanelAction::ClearConsole => {
                 self.debug_panel.console_lines.clear();
@@ -2168,6 +2509,15 @@ impl LitePyApp {
                     .push_terminal("prompt", format!("PS {}> {}", cwd_tag, cmd));
                 if let Err(err) = self.terminal.send_command(&cmd) {
                     self.debug_panel.push_terminal("error", err);
+                }
+            }
+            DebugPanelAction::TerminalCtrlC => {
+                if self.terminal.is_running() {
+                    if let Err(err) = self.terminal.send_ctrl_c() {
+                        self.debug_panel.push_terminal("error", err);
+                    } else {
+                        self.debug_panel.push_terminal("system", "^C");
+                    }
                 }
             }
             DebugPanelAction::ClearTerminal => {
@@ -2197,10 +2547,907 @@ impl LitePyApp {
             }
         }
     }
+    fn show_file_op_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dlg) = self.file_op_dialog.clone() else {
+            return;
+        };
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.file_op_dialog = None;
+            return;
+        }
+
+        let pal = self.palette;
+        let screen = ctx.screen_rect();
+        let mut backdrop_pos: Option<Pos2> = None;
+
+        egui::Area::new(Id::new("litepy_file_op_backdrop"))
+            .order(Order::Middle)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(
+                    r,
+                    Rounding::ZERO,
+                    Color32::from_rgba_unmultiplied(0, 0, 0, if pal.is_dark { 100 } else { 70 }),
+                );
+                if resp.clicked() {
+                    backdrop_pos = resp.interact_pointer_pos();
+                }
+            });
+
+        let mut confirm = false;
+        let mut cancel = false;
+        let modal_w = 400.0_f32.min(screen.width() - 32.0);
+
+        let area_resp = egui::Area::new(Id::new("litepy_file_op_modal"))
+            .order(Order::Foreground)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                let card = egui::Frame::none()
+                    .fill(pal.bg_panel)
+                    .stroke(Stroke::new(1.5_f32, pal.border_strong))
+                    .rounding(Rounding::same(16.0))
+                    .shadow(egui::Shadow {
+                        offset: egui::vec2(0.0, 12.0),
+                        blur: 28.0,
+                        spread: 0.0,
+                        color: Color32::from_black_alpha(if pal.is_dark { 140 } else { 46 }),
+                    })
+                    .inner_margin(Margin::same(18.0))
+                    .show(ui, |ui| {
+                        ui.set_width(modal_w - 36.0);
+                        ui.spacing_mut().item_spacing.y = 10.0;
+
+                        let is_create_file = matches!(dlg, FileOpDialog::CreateFile { .. });
+                        match &mut dlg {
+                            FileOpDialog::CreateFile { parent_dir, input }
+                            | FileOpDialog::CreateFolder { parent_dir, input } => {
+                                let is_file = is_create_file;
+                                ui.label(
+                                    RichText::new(if is_file { "新建文件" } else { "新建文件夹" })
+                                        .size(15.0)
+                                        .strong()
+                                        .color(pal.text_primary),
+                                );
+                                ui.label(
+                                    RichText::new(format!("位置: {}", parent_dir.display()))
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(pal.text_muted),
+                                );
+                                let resp = egui::Frame::none()
+                                    .fill(pal.bg_editor)
+                                    .stroke(Stroke::new(1.3_f32, pal.accent.gamma_multiply(0.55)))
+                                    .rounding(Rounding::same(10.0))
+                                    .inner_margin(Margin::symmetric(10.0, 6.0))
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(input)
+                                                .frame(false)
+                                                .font(egui::TextStyle::Monospace)
+                                                .desired_width(f32::INFINITY)
+                                                .hint_text(
+                                                    RichText::new(if is_file {
+                                                        "例如: helper.py"
+                                                    } else {
+                                                        "例如: utils"
+                                                    })
+                                                    .color(pal.text_muted),
+                                                ),
+                                        )
+                                    })
+                                    .inner;
+                                if self.file_op_focus_next {
+                                    resp.request_focus();
+                                    self.file_op_focus_next = false;
+                                }
+                                if resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                    && !input.trim().is_empty()
+                                {
+                                    confirm = true;
+                                }
+                            }
+                            FileOpDialog::Rename { path, input } => {
+                                ui.label(
+                                    RichText::new("重命名")
+                                        .size(15.0)
+                                        .strong()
+                                        .color(pal.text_primary),
+                                );
+                                ui.label(
+                                    RichText::new(path.display().to_string())
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(pal.text_muted),
+                                );
+                                let resp = egui::Frame::none()
+                                    .fill(pal.bg_editor)
+                                    .stroke(Stroke::new(1.3_f32, pal.accent.gamma_multiply(0.55)))
+                                    .rounding(Rounding::same(10.0))
+                                    .inner_margin(Margin::symmetric(10.0, 6.0))
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(input)
+                                                .frame(false)
+                                                .font(egui::TextStyle::Monospace)
+                                                .desired_width(f32::INFINITY),
+                                        )
+                                    })
+                                    .inner;
+                                if self.file_op_focus_next {
+                                    resp.request_focus();
+                                    self.file_op_focus_next = false;
+                                }
+                                if resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                    && !input.trim().is_empty()
+                                {
+                                    confirm = true;
+                                }
+                            }
+                            FileOpDialog::Delete { path, is_dir } => {
+                                ui.label(
+                                    RichText::new(if *is_dir {
+                                        "确认删除文件夹？"
+                                    } else {
+                                        "确认删除文件？"
+                                    })
+                                    .size(15.0)
+                                    .strong()
+                                    .color(pal.danger),
+                                );
+                                egui::Frame::none()
+                                    .fill(pal.diff_del_bg)
+                                    .rounding(Rounding::same(10.0))
+                                    .inner_margin(Margin::symmetric(10.0, 8.0))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.label(
+                                            RichText::new(path.display().to_string())
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(pal.danger),
+                                        );
+                                    });
+                                ui.label(
+                                    RichText::new("此操作将从磁盘永久删除，无法撤销。")
+                                        .size(11.5)
+                                        .color(pal.text_muted),
+                                );
+                            }
+                        }
+
+                        let is_delete = matches!(dlg, FileOpDialog::Delete { .. });
+                        let can_confirm = match &dlg {
+                            FileOpDialog::CreateFile { input, .. }
+                            | FileOpDialog::CreateFolder { input, .. }
+                            | FileOpDialog::Rename { input, .. } => !input.trim().is_empty(),
+                            FileOpDialog::Delete { .. } => true,
+                        };
+
+                        ui.horizontal(|ui| {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+
+                                    let (cr, c_resp) = ui.allocate_exact_size(
+                                        Vec2::new(72.0, 32.0),
+                                        Sense::click(),
+                                    );
+                                    ui.painter().rect_filled(
+                                        cr,
+                                        Rounding::same(10.0),
+                                        if c_resp.hovered() {
+                                            pal.bg_hover
+                                        } else {
+                                            pal.bg_surface
+                                        },
+                                    );
+                                    ui.painter().rect_stroke(
+                                        cr,
+                                        Rounding::same(10.0),
+                                        Stroke::new(1.0_f32, pal.border_strong),
+                                    );
+                                    let cg = ui.fonts(|f| {
+                                        f.layout_no_wrap(
+                                            "取消".to_string(),
+                                            FontId::proportional(12.0),
+                                            pal.text_secondary,
+                                        )
+                                    });
+                                    theme::paint_galley_centered(
+                                        ui.painter(),
+                                        cr.center(),
+                                        cg,
+                                        pal.text_secondary,
+                                    );
+                                    if c_resp.clicked() {
+                                        cancel = true;
+                                    }
+
+                                    let ok_lbl = if is_delete { "确认删除" } else { "确定" };
+                                    let ok_col = if is_delete { pal.danger } else { pal.accent };
+                                    let (or, o_resp) = ui.allocate_exact_size(
+                                        Vec2::new(88.0, 32.0),
+                                        if can_confirm {
+                                            Sense::click()
+                                        } else {
+                                            Sense::hover()
+                                        },
+                                    );
+                                    let (obg, ofg) = if can_confirm {
+                                        (
+                                            if o_resp.hovered() {
+                                                ok_col.gamma_multiply(0.92)
+                                            } else {
+                                                ok_col
+                                            },
+                                            Color32::WHITE,
+                                        )
+                                    } else {
+                                        (pal.bg_hover, pal.text_muted)
+                                    };
+                                    ui.painter()
+                                        .rect_filled(or, Rounding::same(10.0), obg);
+                                    let og = ui.fonts(|f| {
+                                        f.layout_no_wrap(
+                                            ok_lbl.to_string(),
+                                            FontId::proportional(12.0),
+                                            ofg,
+                                        )
+                                    });
+                                    theme::paint_galley_centered(ui.painter(), or.center(), og, ofg);
+                                    if can_confirm && o_resp.clicked() {
+                                        confirm = true;
+                                    }
+                                },
+                            );
+                        });
+                    });
+
+                let cr = card.response.rect;
+                let ribbon = Rect::from_min_size(
+                    Pos2::new(cr.left() + 24.0, cr.top() + 3.0),
+                    Vec2::new((cr.width() - 48.0).max(20.0), 3.0),
+                );
+                theme::paint_accent_ribbon_rounded(ui.painter(), ribbon, &pal);
+            });
+
+        if cancel {
+            self.file_op_dialog = None;
+            return;
+        }
+
+        if confirm {
+            self.file_op_dialog = None;
+            let mut ensure_dir: Option<PathBuf> = None;
+            let op_res: Result<String, String> = match dlg {
+                FileOpDialog::CreateFile { parent_dir, input } => {
+                    Workspace::create_file(&parent_dir, &input).map(|created| {
+                        self.sidebar.expanded_dirs.insert(parent_dir.clone());
+                        ensure_dir = Some(parent_dir);
+                        let name = created
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("file")
+                            .to_string();
+                        self.open_file_at(created, None);
+                        format!("已新建文件 {}", name)
+                    })
+                }
+                FileOpDialog::CreateFolder { parent_dir, input } => {
+                    Workspace::create_folder(&parent_dir, &input).map(|created| {
+                        self.sidebar.expanded_dirs.insert(parent_dir.clone());
+                        ensure_dir = Some(parent_dir);
+                        let name = created
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("folder")
+                            .to_string();
+                        format!("已新建文件夹 {}", name)
+                    })
+                }
+                FileOpDialog::Rename { path, input } => {
+                    Workspace::rename_path(&path, &input).map(|new_path| {
+                        if self.sidebar.expanded_dirs.remove(&path) {
+                            self.sidebar.expanded_dirs.insert(new_path.clone());
+                        }
+                        self.editor.update_path_after_rename(&path, &new_path);
+                        self.save_persisted_config();
+                        let name = new_path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("")
+                            .to_string();
+                        format!("已重命名为 {}", name)
+                    })
+                }
+                FileOpDialog::Delete { path, .. } => Workspace::delete_path(&path).map(|()| {
+                    self.sidebar.expanded_dirs.remove(&path);
+                    self.editor.close_tabs_under_path(&path);
+                    self.save_persisted_config();
+                    let name = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_string();
+                    format!("已删除 {}", name)
+                }),
+            };
+            match op_res {
+                Ok(msg) => {
+                    self.set_toast(msg);
+                    if let Some(ws) = &mut self.workspace {
+                        let _ = ws.refresh();
+                        if let Some(dir) = ensure_dir {
+                            let _ = ws.ensure_loaded(&dir);
+                        }
+                        let root = ws.root().to_path_buf();
+                        self.intel.index_workspace(&root);
+                    }
+                    if let Some(root) = self.git_repo_root() {
+                        self.git_worker.request_snapshot(root);
+                    }
+                }
+                Err(err) => self.set_toast(err),
+            }
+            return;
+        }
+
+        // Persist edits to dialog input
+        self.file_op_dialog = Some(dlg);
+        if self.file_op_just_opened {
+            self.file_op_just_opened = false;
+        } else if let Some(pos) = backdrop_pos {
+            if !area_resp.response.rect.contains(pos) {
+                self.file_op_dialog = None;
+            }
+        }
+    }
+
+    fn show_unsaved_guard_modal(&mut self, ctx: &egui::Context) {
+        let Some(action) = self.pending_close.clone() else {
+            return;
+        };
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.pending_close = None;
+            return;
+        }
+
+        let dirty_indices = self.dirty_indices_for_close(&action);
+        if dirty_indices.is_empty() {
+            self.pending_close = None;
+            self.execute_close_action(ctx, action);
+            return;
+        }
+
+        let dirty_titles: Vec<String> = dirty_indices
+            .iter()
+            .filter_map(|&i| self.editor.tabs.get(i).map(|t| t.title.clone()))
+            .collect();
+
+        let pal = self.palette;
+        let mood = self.current_mascot_mood();
+        let screen = ctx.screen_rect();
+        let mut backdrop_pos: Option<Pos2> = None;
+
+        egui::Area::new(Id::new("litepy_unsaved_guard_backdrop"))
+            .order(Order::Middle)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(
+                    r,
+                    Rounding::ZERO,
+                    Color32::from_rgba_unmultiplied(0, 0, 0, if pal.is_dark { 110 } else { 78 }),
+                );
+                if resp.clicked() {
+                    backdrop_pos = resp.interact_pointer_pos();
+                }
+            });
+
+        #[derive(Clone, Copy)]
+        enum Choice {
+            SaveAndClose,
+            DiscardAndClose,
+            Cancel,
+        }
+        let mut choice: Option<Choice> = None;
+        let modal_w = 430.0_f32.min(screen.width() - 32.0);
+
+        let area_resp = egui::Area::new(Id::new("litepy_unsaved_guard_modal"))
+            .order(Order::Foreground)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                let card = egui::Frame::none()
+                    .fill(pal.bg_panel)
+                    .stroke(Stroke::new(1.5_f32, pal.border_strong))
+                    .rounding(Rounding::same(18.0))
+                    .shadow(egui::Shadow {
+                        offset: egui::vec2(0.0, 12.0),
+                        blur: 30.0,
+                        spread: 0.0,
+                        color: Color32::from_black_alpha(if pal.is_dark { 145 } else { 48 }),
+                    })
+                    .inner_margin(Margin::same(20.0))
+                    .show(ui, |ui| {
+                        ui.set_width(modal_w - 40.0);
+                        ui.spacing_mut().item_spacing.y = 12.0;
+
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            let (br, _) =
+                                ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
+                            ui.painter()
+                                .rect_filled(br, Rounding::same(11.0), pal.folder_soft);
+                            icons::draw_chibi_mascot(ui.painter(), br.shrink(4.0), mood, &pal);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.label(
+                                    RichText::new("有未保存的更改")
+                                        .size(15.5)
+                                        .strong()
+                                        .color(pal.text_primary),
+                                );
+                                ui.label(
+                                    RichText::new("以下文件尚未保存，是否先保存再关闭？")
+                                        .size(11.5)
+                                        .color(pal.text_muted),
+                                );
+                            });
+                        });
+
+                        egui::Frame::none()
+                            .fill(pal.bg_rail)
+                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .rounding(Rounding::same(10.0))
+                            .inner_margin(Margin::symmetric(10.0, 8.0))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                for title in dirty_titles.iter().take(6) {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("•")
+                                                .size(12.0)
+                                                .color(pal.warning),
+                                        );
+                                        ui.label(
+                                            RichText::new(title)
+                                                .monospace()
+                                                .size(12.0)
+                                                .color(pal.text_primary),
+                                        );
+                                    });
+                                }
+                                if dirty_titles.len() > 6 {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "… 另有 {} 个文件",
+                                            dirty_titles.len() - 6
+                                        ))
+                                        .size(11.0)
+                                        .color(pal.text_muted),
+                                    );
+                                }
+                            });
+
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let avail = ui.available_width();
+                            let cancel_w = 72.0;
+                            let discard_w = 96.0;
+                            let save_w = (avail - cancel_w - discard_w - 16.0).max(110.0);
+
+                            // Primary: 保存并关闭
+                            let (r1, resp1) =
+                                ui.allocate_exact_size(Vec2::new(save_w, 34.0), Sense::click());
+                            ui.painter().rect_filled(
+                                r1,
+                                Rounding::same(11.0),
+                                if resp1.hovered() {
+                                    pal.accent.gamma_multiply(0.92)
+                                } else {
+                                    pal.accent
+                                },
+                            );
+                            let g1 = ui.fonts(|f| {
+                                f.layout_no_wrap(
+                                    "保存并关闭".to_string(),
+                                    FontId::proportional(12.0),
+                                    Color32::WHITE,
+                                )
+                            });
+                            theme::paint_galley_centered(
+                                ui.painter(),
+                                r1.center(),
+                                g1,
+                                Color32::WHITE,
+                            );
+                            if resp1.clicked() {
+                                choice = Some(Choice::SaveAndClose);
+                            }
+
+                            // Danger: 不保存
+                            let (r2, resp2) =
+                                ui.allocate_exact_size(Vec2::new(discard_w, 34.0), Sense::click());
+                            ui.painter().rect_filled(
+                                r2,
+                                Rounding::same(11.0),
+                                if resp2.hovered() {
+                                    pal.danger
+                                } else {
+                                    pal.diff_del_bg
+                                },
+                            );
+                            let fg2 = if resp2.hovered() {
+                                Color32::WHITE
+                            } else {
+                                pal.danger
+                            };
+                            let g2 = ui.fonts(|f| {
+                                f.layout_no_wrap(
+                                    "不保存".to_string(),
+                                    FontId::proportional(12.0),
+                                    fg2,
+                                )
+                            });
+                            theme::paint_galley_centered(ui.painter(), r2.center(), g2, fg2);
+                            if resp2.clicked() {
+                                choice = Some(Choice::DiscardAndClose);
+                            }
+
+                            // Cancel
+                            let (r3, resp3) =
+                                ui.allocate_exact_size(Vec2::new(cancel_w, 34.0), Sense::click());
+                            ui.painter().rect_filled(
+                                r3,
+                                Rounding::same(11.0),
+                                if resp3.hovered() {
+                                    pal.bg_hover
+                                } else {
+                                    pal.bg_surface
+                                },
+                            );
+                            ui.painter().rect_stroke(
+                                r3,
+                                Rounding::same(11.0),
+                                Stroke::new(1.0_f32, pal.border_strong),
+                            );
+                            let g3 = ui.fonts(|f| {
+                                f.layout_no_wrap(
+                                    "取消".to_string(),
+                                    FontId::proportional(12.0),
+                                    pal.text_secondary,
+                                )
+                            });
+                            theme::paint_galley_centered(
+                                ui.painter(),
+                                r3.center(),
+                                g3,
+                                pal.text_secondary,
+                            );
+                            if resp3.clicked() {
+                                choice = Some(Choice::Cancel);
+                            }
+                        });
+                    });
+
+                let cr = card.response.rect;
+                let ribbon = Rect::from_min_size(
+                    Pos2::new(cr.left() + 26.0, cr.top() + 3.0),
+                    Vec2::new((cr.width() - 52.0).max(20.0), 3.5),
+                );
+                theme::paint_accent_ribbon_rounded(ui.painter(), ribbon, &pal);
+            });
+
+        if let Some(ch) = choice {
+            self.pending_close = None;
+            match ch {
+                Choice::SaveAndClose => {
+                    let mut all_saved = true;
+                    for &idx in &dirty_indices {
+                        if let Some(tab) = self.editor.tabs.get_mut(idx) {
+                            let res = if tab.path.is_some() {
+                                tab.save()
+                            } else {
+                                let mut dialog = rfd::FileDialog::new().set_file_name(&tab.title);
+                                if let Some(ws) = &self.workspace {
+                                    dialog = dialog.set_directory(ws.root());
+                                }
+                                if let Some(p) = dialog.save_file() {
+                                    tab.save_as(p)
+                                } else {
+                                    all_saved = false;
+                                    break;
+                                }
+                            };
+                            match res {
+                                Ok(()) => {
+                                    if let Some(p) = &tab.path {
+                                        self.intel.update_buffer(p, &tab.content);
+                                    }
+                                }
+                                Err(err) => {
+                                    self.set_toast(err);
+                                    all_saved = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if all_saved {
+                        self.execute_close_action(ctx, action);
+                    }
+                }
+                Choice::DiscardAndClose => {
+                    self.execute_close_action(ctx, action);
+                }
+                Choice::Cancel => {}
+            }
+            return;
+        }
+
+        if self.pending_close_just_opened {
+            self.pending_close_just_opened = false;
+        } else if let Some(pos) = backdrop_pos {
+            if !area_resp.response.rect.contains(pos) {
+                self.pending_close = None;
+            }
+        }
+    }
+
+    fn show_conditional_bp_popover(&mut self, ctx: &egui::Context) {
+        let Some(mut ed) = self.cond_bp_editor.clone() else {
+            return;
+        };
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.cond_bp_editor = None;
+            return;
+        }
+
+        let pal = self.palette;
+        let screen = ctx.screen_rect();
+        let pop_w = 320.0_f32.min(screen.width() - 24.0);
+        let x = (ed.pos.x + 12.0).clamp(12.0, (screen.right() - pop_w - 12.0).max(12.0));
+        let y = (ed.pos.y - 10.0).clamp(48.0, (screen.bottom() - 140.0).max(48.0));
+
+        #[derive(Clone, Copy)]
+        enum BpAction {
+            Save,
+            Clear,
+            Cancel,
+        }
+        let mut act: Option<BpAction> = None;
+
+        let area_resp = egui::Area::new(Id::new("litepy_cond_bp_popover"))
+            .order(Order::Foreground)
+            .fixed_pos(Pos2::new(x, y))
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(pal.bg_panel)
+                    .stroke(Stroke::new(1.5_f32, pal.warning.gamma_multiply(0.65)))
+                    .rounding(Rounding::same(14.0))
+                    .shadow(egui::Shadow {
+                        offset: egui::vec2(0.0, 8.0),
+                        blur: 22.0,
+                        spread: 0.0,
+                        color: Color32::from_black_alpha(if pal.is_dark { 130 } else { 42 }),
+                    })
+                    .inner_margin(Margin::same(12.0))
+                    .show(ui, |ui| {
+                        ui.set_width(pop_w - 24.0);
+                        ui.spacing_mut().item_spacing.y = 8.0;
+
+                        ui.horizontal(|ui| {
+                            let (gr, _) =
+                                ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                            icons::paint_breakpoint_gem(
+                                ui.painter(),
+                                gr.center(),
+                                4.5,
+                                pal.breakpoint_red,
+                            );
+                            ui.painter().circle_stroke(
+                                gr.center(),
+                                6.2,
+                                Stroke::new(1.5_f32, pal.warning),
+                            );
+                            ui.label(
+                                RichText::new(format!("条件断点 (第 {} 行)", ed.line))
+                                    .size(12.5)
+                                    .strong()
+                                    .color(pal.text_primary),
+                            );
+                        });
+
+                        let resp = egui::Frame::none()
+                            .fill(pal.bg_editor)
+                            .stroke(Stroke::new(1.2_f32, pal.border_strong))
+                            .rounding(Rounding::same(9.0))
+                            .inner_margin(Margin::symmetric(8.0, 5.0))
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut ed.input)
+                                        .frame(false)
+                                        .font(egui::TextStyle::Monospace)
+                                        .desired_width(f32::INFINITY)
+                                        .hint_text(
+                                            RichText::new("Python 布尔表达式，如 i == 4")
+                                                .size(11.5)
+                                                .color(pal.text_muted),
+                                        ),
+                                )
+                            })
+                            .inner;
+                        if ed.focus_next {
+                            resp.request_focus();
+                            ed.focus_next = false;
+                        }
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            act = Some(BpAction::Save);
+                        }
+
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let avail = ui.available_width();
+                            let cancel_w = 56.0;
+                            let clear_w = 72.0;
+                            let save_w = (avail - cancel_w - clear_w - 12.0).max(76.0);
+
+                            let (r1, resp1) =
+                                ui.allocate_exact_size(Vec2::new(save_w, 26.0), Sense::click());
+                            ui.painter().rect_filled(
+                                r1,
+                                Rounding::same(8.0),
+                                if resp1.hovered() {
+                                    pal.accent.gamma_multiply(0.92)
+                                } else {
+                                    pal.accent
+                                },
+                            );
+                            let g1 = ui.fonts(|f| {
+                                f.layout_no_wrap(
+                                    "保存条件".to_string(),
+                                    FontId::proportional(11.0),
+                                    Color32::WHITE,
+                                )
+                            });
+                            theme::paint_galley_centered(
+                                ui.painter(),
+                                r1.center(),
+                                g1,
+                                Color32::WHITE,
+                            );
+                            if resp1.clicked() {
+                                act = Some(BpAction::Save);
+                            }
+
+                            let (r2, resp2) =
+                                ui.allocate_exact_size(Vec2::new(clear_w, 26.0), Sense::click());
+                            ui.painter().rect_filled(
+                                r2,
+                                Rounding::same(8.0),
+                                if resp2.hovered() {
+                                    pal.bg_hover
+                                } else {
+                                    pal.folder_soft
+                                },
+                            );
+                            let g2 = ui.fonts(|f| {
+                                f.layout_no_wrap(
+                                    "清除条件".to_string(),
+                                    FontId::proportional(11.0),
+                                    pal.warning,
+                                )
+                            });
+                            theme::paint_galley_centered(ui.painter(), r2.center(), g2, pal.warning);
+                            if resp2.clicked() {
+                                act = Some(BpAction::Clear);
+                            }
+
+                            let (r3, resp3) =
+                                ui.allocate_exact_size(Vec2::new(cancel_w, 26.0), Sense::click());
+                            ui.painter().rect_filled(
+                                r3,
+                                Rounding::same(8.0),
+                                if resp3.hovered() {
+                                    pal.bg_hover
+                                } else {
+                                    pal.bg_surface
+                                },
+                            );
+                            let g3 = ui.fonts(|f| {
+                                f.layout_no_wrap(
+                                    "取消".to_string(),
+                                    FontId::proportional(11.0),
+                                    pal.text_secondary,
+                                )
+                            });
+                            theme::paint_galley_centered(
+                                ui.painter(),
+                                r3.center(),
+                                g3,
+                                pal.text_secondary,
+                            );
+                            if resp3.clicked() {
+                                act = Some(BpAction::Cancel);
+                            }
+                        });
+                    });
+            });
+
+        if let Some(a) = act {
+            self.cond_bp_editor = None;
+            match a {
+                BpAction::Save => {
+                    let cond = {
+                        let t = ed.input.trim();
+                        if t.is_empty() {
+                            None
+                        } else {
+                            Some(t.to_string())
+                        }
+                    };
+                    self.editor
+                        .set_breakpoint_condition(&ed.file, ed.line, cond.clone());
+                    self.sync_live_breakpoints(&ed.file);
+                    if let Some(c) = cond {
+                        self.set_toast(format!("已设置条件断点 L{}: {}", ed.line, c));
+                    } else {
+                        self.set_toast(format!("已设置断点 L{}", ed.line));
+                    }
+                }
+                BpAction::Clear => {
+                    if self.editor.has_breakpoint(&ed.file, ed.line) {
+                        self.editor.set_breakpoint_condition(&ed.file, ed.line, None);
+                        self.sync_live_breakpoints(&ed.file);
+                        self.set_toast(format!("已清除第 {} 行断点条件", ed.line));
+                    } else {
+                        self.set_toast(format!("第 {} 行暂无断点", ed.line));
+                    }
+                }
+                BpAction::Cancel => {}
+            }
+            return;
+        }
+
+        if ed.just_opened {
+            ed.just_opened = false;
+            self.cond_bp_editor = Some(ed);
+        } else {
+            let mut close_outside = false;
+            if ctx.input(|i| i.pointer.any_pressed()) {
+                if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+                    if !area_resp.response.rect.contains(pos) {
+                        close_outside = true;
+                    }
+                }
+            }
+            if close_outside {
+                self.cond_bp_editor = None;
+            } else {
+                self.cond_bp_editor = Some(ed);
+            }
+        }
+    }
 }
 
 impl eframe::App for LitePyApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Intercept OS window close when any tab has unsaved changes
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_window_close {
+            let has_dirty = self.editor.tabs.iter().any(|t| t.is_dirty);
+            if has_dirty {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.pending_close = Some(PendingCloseAction::Window);
+                self.pending_close_just_opened = true;
+            } else {
+                self.save_persisted_config();
+            }
+        }
+
         self.poll_background_events();
         self.handle_global_shortcuts(ctx);
 
@@ -2342,7 +3589,12 @@ impl eframe::App for LitePyApp {
         let modals_blocking_hover = self.settings_modal.open
             || self.theme_menu_open
             || self.folder_menu_open
-            || self.pending_open_folder.is_some();
+            || self.pending_open_folder.is_some()
+            || self.quick_open.open
+            || self.goto_line.open
+            || self.file_op_dialog.is_some()
+            || self.pending_close.is_some()
+            || self.cond_bp_editor.is_some();
         let mut code_actions = Vec::new();
         egui::CentralPanel::default()
             .frame(theme::panel_frame(pal.bg_editor))
@@ -2364,10 +3616,35 @@ impl eframe::App for LitePyApp {
             self.handle_code_view_action(ctx, act);
         }
 
-        // 7. Floating Popups & Modals (Folder menu, Theme dropdown, Open Folder choice, Settings)
+        // 7. Floating Popups & Modals
         self.show_folder_context_menu(ctx);
         self.show_theme_dropdown(ctx);
         self.show_open_folder_choice_modal(ctx);
+        self.show_conditional_bp_popover(ctx);
+        self.show_file_op_dialog(ctx);
+        self.show_unsaved_guard_modal(ctx);
+        if let Some(picked_file) =
+            quick_open::show_quick_open(ctx, &mut self.quick_open, self.workspace.as_ref(), &pal)
+        {
+            self.open_file_at(picked_file, None);
+        }
+        let max_line = self
+            .editor
+            .active_doc()
+            .map(|d| d.line_count())
+            .unwrap_or(1);
+        if let Some(target_line) =
+            quick_open::show_goto_line(ctx, &mut self.goto_line, max_line, &pal)
+        {
+            if let Some(idx) = self.editor.active_tab {
+                let char_idx = self.editor.tabs[idx].char_index_for_line(target_line);
+                self.editor.tabs[idx].cursor_line = target_line;
+                self.editor.tabs[idx].cursor_col = 1;
+                self.code_view.pending_scroll_to_line = Some(target_line);
+                self.code_view.pending_cursor_char_idx = Some(char_idx);
+                self.code_view.pending_focus_editor = true;
+            }
+        }
         self.show_settings_window(ctx);
 
         if self.runner.is_running()

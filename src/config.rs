@@ -46,6 +46,14 @@ pub struct PersistedConfig {
     pub font_size: f32,
     #[serde(default = "default_tab_size")]
     pub tab_size: usize,
+    #[serde(default)]
+    pub run_args: String,
+    #[serde(default = "default_true")]
+    pub load_dotenv: bool,
+    #[serde(default)]
+    pub last_open_tabs: Vec<PathBuf>,
+    #[serde(default)]
+    pub last_active_tab: Option<PathBuf>,
 }
 
 impl Default for PersistedConfig {
@@ -61,6 +69,10 @@ impl Default for PersistedConfig {
             git_path: app.git_path,
             font_size: app.font_size,
             tab_size: app.tab_size,
+            run_args: app.run_args,
+            load_dotenv: app.load_dotenv,
+            last_open_tabs: Vec::new(),
+            last_active_tab: None,
         }
     }
 }
@@ -167,6 +179,13 @@ mod tests {
             git_path: r"C:\Program Files\Git\cmd\git.exe".to_string(),
             font_size: 16.0,
             tab_size: 2,
+            run_args: "--port 8080 --env \"测试\"".to_string(),
+            load_dotenv: false,
+            last_open_tabs: vec![
+                PathBuf::from(r"F:\学习\编辑器\测试项目\main.py"),
+                PathBuf::from(r"F:\学习\编辑器\测试项目\utils\中文.py"),
+            ],
+            last_active_tab: Some(PathBuf::from(r"F:\学习\编辑器\测试项目\utils\中文.py")),
         };
 
         save_config_to(&cfg_file, &original).expect("save_config_to should succeed");
@@ -224,6 +243,10 @@ mod tests {
         assert_eq!(loaded.python_path, detect_default_python());
         assert_eq!(loaded.git_path, detect_default_git());
         assert_eq!(loaded.tab_size, 4);
+        assert_eq!(loaded.run_args, "");
+        assert!(loaded.load_dotenv);
+        assert!(loaded.last_open_tabs.is_empty());
+        assert_eq!(loaded.last_active_tab, None);
 
         let _ = fs::remove_dir_all(&dir);
     }

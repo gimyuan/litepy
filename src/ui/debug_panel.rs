@@ -5,6 +5,7 @@ use eframe::egui::{
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
+use crate::terminal::AnsiSpan;
 use crate::types::{Breakpoint, DebugState, ScopeInfo, StackFrameInfo, VariableInfo};
 use crate::ui::icons::{self, Icon};
 use crate::ui::theme::{self, ThemePalette};
@@ -28,6 +29,7 @@ pub struct ConsoleLine {
 pub struct TerminalLine {
     pub category: String,
     pub text: String,
+    pub spans: Vec<AnsiSpan>,
 }
 
 #[derive(Debug, Clone)]
@@ -37,8 +39,10 @@ pub enum DebugPanelAction {
     RequestVariables(i64),
     JumpToLocation { file: PathBuf, line: usize },
     RemoveBreakpoint { file: PathBuf, line: usize },
+    EditBreakpointCondition { file: PathBuf, line: usize, pos: Pos2 },
     ClearConsole,
     RunTerminalCommand(String),
+    TerminalCtrlC,
     ClearTerminal,
     RestartTerminal,
     SwitchToTerminal,
@@ -109,8 +113,40 @@ impl DebugPanelState {
             self.terminal_lines.push(TerminalLine {
                 category: cat.clone(),
                 text: clean.to_string(),
+                spans: Vec::new(),
             });
         }
+        self.trim_terminal_lines();
+    }
+
+    pub fn push_terminal_ansi(
+        &mut self,
+        is_stderr: bool,
+        text: String,
+        spans: Vec<AnsiSpan>,
+        replace_last: bool,
+    ) {
+        let cat = if is_stderr { "stderr" } else { "stdout" }.to_string();
+        let clean_text = text.trim_end_matches(&['\r', '\n'][..]).to_string();
+        if replace_last {
+            if let Some(last) = self.terminal_lines.last_mut() {
+                if last.category == "stdout" || last.category == "stderr" {
+                    last.category = cat;
+                    last.text = clean_text;
+                    last.spans = spans;
+                    return;
+                }
+            }
+        }
+        self.terminal_lines.push(TerminalLine {
+            category: cat,
+            text: clean_text,
+            spans,
+        });
+        self.trim_terminal_lines();
+    }
+
+    fn trim_terminal_lines(&mut self) {
         const MAX_LINES: usize = 2000;
         if self.terminal_lines.len() > MAX_LINES {
             let overflow = self.terminal_lines.len() - MAX_LINES;
@@ -222,25 +258,27 @@ pub fn show(
                 if state.active_tab == DebugPanelTab::Terminal
                     && !state.terminal_cwd_display.is_empty()
                 {
-                    ui.add_space(6.0);
-                    let cwd_g = ui.fonts(|f| {
-                        f.layout_no_wrap(
-                            state.terminal_cwd_display.clone(),
-                            FontId::monospace(10.5),
+                    let max_cwd_w = (ui.available_width() - 178.0).clamp(0.0, 300.0);
+                    if max_cwd_w >= 48.0 {
+                        ui.add_space(6.0);
+                        let cwd_g = ui.fonts(|f| {
+                            f.layout_no_wrap(
+                                state.terminal_cwd_display.clone(),
+                                FontId::monospace(10.5),
+                                pal.text_muted,
+                            )
+                        });
+                        let draw_w = cwd_g.size().x.min(max_cwd_w);
+                        let (cr, _) =
+                            ui.allocate_exact_size(Vec2::new(draw_w, 22.0), Sense::hover());
+                        theme::paint_galley_left_centered(
+                            &ui.painter().with_clip_rect(cr),
+                            cr.left(),
+                            cr.center().y,
+                            cwd_g,
                             pal.text_muted,
-                        )
-                    });
-                    let max_cwd_w = (ui.available_width() - 96.0).clamp(60.0, 320.0);
-                    let draw_w = cwd_g.size().x.min(max_cwd_w);
-                    let (cr, _) =
-                        ui.allocate_exact_size(Vec2::new(draw_w, 22.0), Sense::hover());
-                    theme::paint_galley_left_centered(
-                        &ui.painter().with_clip_rect(cr),
-                        cr.left(),
-                        cr.center().y,
-                        cwd_g,
-                        pal.text_muted,
-                    );
+                        );
+                    }
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -298,6 +336,46 @@ pub fn show(
                         .clicked()
                         {
                             actions.push(DebugPanelAction::RestartTerminal);
+                        }
+                        // Crisp `Ctrl+C 中断` pill button
+                        let c_g_measure = ui.fonts(|f| {
+                            f.layout_no_wrap(
+                                "Ctrl+C 中断".to_string(),
+                                FontId::proportional(10.0),
+                                pal.danger,
+                            )
+                        });
+                        let c_w = (c_g_measure.size().x + 14.0).ceil().max(68.0);
+                        let (cr, c_resp) =
+                            ui.allocate_exact_size(Vec2::new(c_w, 22.0), Sense::click());
+                        ui.painter().rect_filled(
+                            cr,
+                            Rounding::same(8.0),
+                            if c_resp.hovered() {
+                                pal.danger
+                            } else {
+                                pal.diff_del_bg
+                            },
+                        );
+                        let c_fg = if c_resp.hovered() {
+                            Color32::WHITE
+                        } else {
+                            pal.danger
+                        };
+                        let c_g = if c_resp.hovered() {
+                            ui.fonts(|f| {
+                                f.layout_no_wrap(
+                                    "Ctrl+C 中断".to_string(),
+                                    FontId::proportional(10.0),
+                                    c_fg,
+                                )
+                            })
+                        } else {
+                            c_g_measure
+                        };
+                        theme::paint_galley_centered(ui.painter(), cr.center(), c_g, c_fg);
+                        if c_resp.on_hover_text("向终端发送 Ctrl+C 中断信号").clicked() {
+                            actions.push(DebugPanelAction::TerminalCtrlC);
                         }
                     }
                 });
@@ -619,6 +697,43 @@ fn show_console(
         });
 }
 
+fn adapt_ansi_color(rgb: [u8; 3], is_dark: bool, bold: bool) -> Color32 {
+    let [r, g, b] = rgb;
+    let luma = 0.299 * (r as f32) + 0.587 * (g as f32) + 0.114 * (b as f32);
+    let (mut rf, mut gf, mut bf) = (r as f32, g as f32, b as f32);
+
+    if !is_dark && luma > 168.0 {
+        // Darken bright ANSI colors (e.g. yellow/cyan/white) so they stay crisp on light themes
+        let scale = if luma > 215.0 { 0.42 } else { 0.62 };
+        rf *= scale;
+        gf *= scale;
+        bf *= scale;
+    } else if is_dark && luma < 60.0 {
+        // Lift very dark ANSI colors on dark themes so text never vanishes
+        rf = (rf + 44.0).min(255.0);
+        gf = (gf + 44.0).min(255.0);
+        bf = (bf + 44.0).min(255.0);
+    }
+
+    if bold {
+        if is_dark {
+            rf = (rf + 18.0).min(255.0);
+            gf = (gf + 18.0).min(255.0);
+            bf = (bf + 18.0).min(255.0);
+        } else {
+            rf *= 0.86;
+            gf *= 0.86;
+            bf *= 0.86;
+        }
+    }
+
+    Color32::from_rgb(
+        rf.round().clamp(0.0, 255.0) as u8,
+        gf.round().clamp(0.0, 255.0) as u8,
+        bf.round().clamp(0.0, 255.0) as u8,
+    )
+}
+
 fn show_terminal(
     ui: &mut egui::Ui,
     state: &mut DebugPanelState,
@@ -664,18 +779,47 @@ fn show_terminal(
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     for line in &state.terminal_lines {
-                        let color = match line.category.as_str() {
+                        let default_color = match line.category.as_str() {
                             "prompt" => pal.accent,
                             "stderr" | "error" => pal.danger,
                             "system" => pal.text_muted,
                             _ => pal.text_primary,
                         };
-                        ui.label(
-                            RichText::new(&line.text)
-                                .monospace()
-                                .size(12.0)
-                                .color(color),
-                        );
+                        if !line.spans.is_empty() {
+                            let mut job = egui::text::LayoutJob::default();
+                            for span in &line.spans {
+                                let fg = match span.fg {
+                                    Some(rgb) => adapt_ansi_color(rgb, pal.is_dark, span.bold),
+                                    None => {
+                                        if span.bold && pal.is_dark {
+                                            Color32::from_rgb(
+                                                default_color.r().saturating_add(18),
+                                                default_color.g().saturating_add(18),
+                                                default_color.b().saturating_add(18),
+                                            )
+                                        } else if span.bold {
+                                            default_color.gamma_multiply(0.85)
+                                        } else {
+                                            default_color
+                                        }
+                                    }
+                                };
+                                let fmt = egui::TextFormat {
+                                    font_id: FontId::monospace(12.0),
+                                    color: fg,
+                                    ..Default::default()
+                                };
+                                job.append(&span.text, 0.0, fmt);
+                            }
+                            ui.label(job);
+                        } else {
+                            ui.label(
+                                RichText::new(&line.text)
+                                    .monospace()
+                                    .size(12.0)
+                                    .color(default_color),
+                            );
+                        }
                     }
                 });
         }
@@ -1110,12 +1254,21 @@ fn show_breakpoints(
                             .rect_filled(row_r, Rounding::same(6.0), pal.bg_hover);
                     }
 
+                    let has_cond = bp.condition.as_deref().is_some_and(|c| !c.trim().is_empty());
+                    let gem_center = Pos2::new(row_r.left() + 12.0, row_r.center().y);
                     icons::paint_breakpoint_gem(
                         ui.painter(),
-                        Pos2::new(row_r.left() + 12.0, row_r.center().y),
+                        gem_center,
                         4.2,
                         pal.breakpoint_red,
                     );
+                    if has_cond {
+                        ui.painter().circle_stroke(
+                            gem_center,
+                            6.0,
+                            Stroke::new(1.5_f32, pal.warning),
+                        );
+                    }
 
                     let file_name = bp
                         .file
@@ -1123,52 +1276,128 @@ fn show_breakpoints(
                         .and_then(|s| s.to_str())
                         .unwrap_or("file");
                     let loc = format!("{}:{}", file_name, bp.line);
-                    ui.painter().text(
-                        Pos2::new(row_r.left() + 24.0, row_r.center().y),
-                        Align2::LEFT_CENTER,
-                        &loc,
-                        FontId::monospace(12.0),
+                    let loc_g = ui.fonts(|f| {
+                        f.layout_no_wrap(loc.clone(), FontId::monospace(12.0), pal.text_primary)
+                    });
+                    let loc_w = loc_g.size().x;
+                    theme::paint_galley_left_centered(
+                        ui.painter(),
+                        row_r.left() + 24.0,
+                        row_r.center().y,
+                        loc_g,
                         pal.text_primary,
                     );
-                    ui.painter().text(
-                        Pos2::new(
-                            row_r.left() + 24.0 + (loc.len() as f32) * 7.8 + 14.0,
-                            row_r.center().y,
-                        ),
-                        Align2::LEFT_CENTER,
-                        bp.file.display().to_string(),
-                        FontId::proportional(11.0),
+
+                    let mut next_x = row_r.left() + 24.0 + loc_w + 10.0;
+                    if let Some(cond) = bp.condition.as_deref().filter(|c| !c.trim().is_empty()) {
+                        let cond_text = format!("if {}", cond);
+                        let cg = ui.fonts(|f| {
+                            f.layout_no_wrap(cond_text, FontId::monospace(10.5), pal.warning)
+                        });
+                        let cw = (cg.size().x + 12.0).ceil();
+                        let cr = Rect::from_center_size(
+                            Pos2::new(next_x + cw * 0.5, row_r.center().y),
+                            Vec2::new(cw, 18.0),
+                        );
+                        ui.painter()
+                            .rect_filled(cr, Rounding::same(6.0), pal.folder_soft);
+                        theme::paint_galley_centered(ui.painter(), cr.center(), cg, pal.warning);
+                        next_x = cr.right() + 10.0;
+                    }
+
+                    let path_g = ui.fonts(|f| {
+                        f.layout_no_wrap(
+                            bp.file.display().to_string(),
+                            FontId::proportional(11.0),
+                            pal.text_muted,
+                        )
+                    });
+                    let path_clip = Rect::from_min_max(
+                        Pos2::new(next_x, row_r.top()),
+                        Pos2::new((row_r.right() - 78.0).max(next_x), row_r.bottom()),
+                    );
+                    theme::paint_galley_left_centered(
+                        &ui.painter().with_clip_rect(path_clip),
+                        next_x,
+                        row_r.center().y,
+                        path_g,
                         pal.text_muted,
                     );
 
-                    let mut removed = false;
+                    let mut handled_btn = false;
                     if hovered {
-                        let close_rect = Rect::from_min_max(
-                            Pos2::new(row_r.right() - 24.0, row_r.top() + 3.0),
+                        let btn_rect = Rect::from_min_max(
+                            Pos2::new(row_r.right() - 72.0, row_r.top() + 3.0),
                             Pos2::new(row_r.right() - 4.0, row_r.bottom() - 3.0),
                         );
-                        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(close_rect), |ui| {
-                            if icons::icon_button(
-                                ui,
-                                Vec2::splat(20.0),
-                                Icon::Close,
-                                "移除断点",
-                                false,
-                                pal.text_secondary,
-                                pal,
-                            )
-                            .clicked()
-                            {
-                                actions.push(DebugPanelAction::RemoveBreakpoint {
-                                    file: bp.file.clone(),
-                                    line: bp.line,
-                                });
-                                removed = true;
-                            }
+                        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(btn_rect), |ui| {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    if icons::icon_button(
+                                        ui,
+                                        Vec2::splat(20.0),
+                                        Icon::Close,
+                                        "移除断点",
+                                        false,
+                                        pal.text_secondary,
+                                        pal,
+                                    )
+                                    .clicked()
+                                    {
+                                        actions.push(DebugPanelAction::RemoveBreakpoint {
+                                            file: bp.file.clone(),
+                                            line: bp.line,
+                                        });
+                                        handled_btn = true;
+                                    }
+
+                                    let (er, e_resp) = ui.allocate_exact_size(
+                                        Vec2::new(38.0, 20.0),
+                                        Sense::click(),
+                                    );
+                                    ui.painter().rect_filled(
+                                        er,
+                                        Rounding::same(6.0),
+                                        if e_resp.hovered() {
+                                            pal.warning
+                                        } else {
+                                            pal.folder_soft
+                                        },
+                                    );
+                                    let e_fg = if e_resp.hovered() {
+                                        Color32::WHITE
+                                    } else {
+                                        pal.warning
+                                    };
+                                    let eg = ui.fonts(|f| {
+                                        f.layout_no_wrap(
+                                            "条件".to_string(),
+                                            FontId::proportional(10.0),
+                                            e_fg,
+                                        )
+                                    });
+                                    theme::paint_galley_centered(
+                                        ui.painter(),
+                                        er.center(),
+                                        eg,
+                                        e_fg,
+                                    );
+                                    if e_resp.on_hover_text("编辑条件断点表达式").clicked() {
+                                        actions.push(DebugPanelAction::EditBreakpointCondition {
+                                            file: bp.file.clone(),
+                                            line: bp.line,
+                                            pos: er.left_top(),
+                                        });
+                                        handled_btn = true;
+                                    }
+                                },
+                            );
                         });
                     }
 
-                    if !removed && row_resp.clicked() {
+                    if !handled_btn && row_resp.clicked() {
                         actions.push(DebugPanelAction::JumpToLocation {
                             file: bp.file.clone(),
                             line: bp.line,
