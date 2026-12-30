@@ -1,0 +1,1145 @@
+use crate::types::{GitCommitInfo, GitFileEntry, GitFileStatus, GitRepoSnapshot};
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+const MAX_UNTRACKED_PREVIEW_LINES: usize = 500;
+const MAX_UNTRACKED_PREVIEW_BYTES: u64 = 256 * 1024;
+const RECENT_COMMIT_LIMIT: usize = 20;
+
+#[derive(Debug)]
+struct GitCommandOutput {
+    success: bool,
+    stdout: String,
+    stderr: String,
+}
+
+fn build_git_command(cwd: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(cwd)
+        .arg("-c")
+        .arg("core.quotepath=false")
+        .env("GIT_TERMINAL_PROMPT", "0");
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+fn run_git(cwd: &Path, args: &[&str]) -> Result<GitCommandOutput, String> {
+    let mut cmd = build_git_command(cwd);
+    cmd.args(args);
+
+    match cmd.output() {
+        Ok(output) => Ok(GitCommandOutput {
+            success: output.status.success(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Err("git executable not found in PATH".to_string())
+        }
+        Err(err) => Err(format!("Failed to execute git: {err}")),
+    }
+}
+
+fn combine_output(stdout: &str, stderr: &str) -> String {
+    let out = stdout.trim();
+    let err = stderr.trim();
+    match (out.is_empty(), err.is_empty()) {
+        (false, false) => format!("{out}\n{err}"),
+        (false, true) => out.to_string(),
+        (true, false) => err.to_string(),
+        (true, true) => String::new(),
+    }
+}
+
+/// Stateless Git command wrapper backed by the system `git` executable.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default)]
+pub struct GitClient;
+
+#[allow(dead_code)]
+impl GitClient {
+    /// Inspects `dir` (or its parent if `dir` is a file) and returns a complete repository snapshot.
+    pub fn snapshot(dir: &Path) -> GitRepoSnapshot {
+        let target_dir = if dir.is_file() {
+            dir.parent().unwrap_or(dir)
+        } else {
+            dir
+        };
+
+        if !target_dir.exists() {
+            return GitRepoSnapshot::default();
+        }
+
+        let toplevel_out = match run_git(target_dir, &["rev-parse", "--show-toplevel"]) {
+            Ok(out) => out,
+            Err(err) => {
+                return GitRepoSnapshot {
+                    is_repo: false,
+                    error: Some(err),
+                    ..Default::default()
+                };
+            }
+        };
+
+        if !toplevel_out.success {
+            return GitRepoSnapshot::default();
+        }
+
+        let root_str = toplevel_out.stdout.trim();
+        if root_str.is_empty() {
+            return GitRepoSnapshot::default();
+        }
+        let root = PathBuf::from(root_str);
+
+        let status_out = match run_git(&root, &["status", "--porcelain=v1", "--branch", "-uall"]) {
+            Ok(out) => out,
+            Err(err) => {
+                return GitRepoSnapshot {
+                    is_repo: true,
+                    root: Some(root),
+                    error: Some(err),
+                    ..Default::default()
+                };
+            }
+        };
+
+        if !status_out.success {
+            let msg = combine_output(&status_out.stdout, &status_out.stderr);
+            return GitRepoSnapshot {
+                is_repo: true,
+                root: Some(root),
+                error: Some(if msg.is_empty() {
+                    "git status failed".to_string()
+                } else {
+                    msg
+                }),
+                ..Default::default()
+            };
+        }
+
+        let (branch, ahead, behind, entries) = parse_porcelain_status(&status_out.stdout);
+
+        let limit_str = RECENT_COMMIT_LIMIT.to_string();
+        let recent_commits = match run_git(
+            &root,
+            &[
+                "log",
+                "-n",
+                &limit_str,
+                "--pretty=format:%h%x1f%an%x1f%ar%x1f%s",
+            ],
+        ) {
+            Ok(out) if out.success => parse_log_output(&out.stdout),
+            // Unborn repositories (no commits yet) return a non-zero exit code for `git log`.
+            _ => Vec::new(),
+        };
+
+        GitRepoSnapshot {
+            is_repo: true,
+            root: Some(root),
+            branch,
+            ahead,
+            behind,
+            entries,
+            recent_commits,
+            error: None,
+        }
+    }
+
+    /// Returns the unified diff for `rel_path` (staged if `staged == true`, unstaged otherwise).
+    /// For untracked files when `staged == false`, generates a synthetic `+` preview diff.
+    pub fn diff_file(repo_root: &Path, rel_path: &str, staged: bool) -> Result<String, String> {
+        let mut args = vec!["diff"];
+        if staged {
+            args.push("--cached");
+        }
+        args.push("--");
+        args.push(rel_path);
+
+        let out = run_git(repo_root, &args)?;
+        if !out.success {
+            let msg = combine_output(&out.stdout, &out.stderr);
+            return Err(if msg.is_empty() {
+                format!("git diff failed for {rel_path}")
+            } else {
+                msg
+            });
+        }
+
+        if !out.stdout.is_empty() || staged {
+            return Ok(out.stdout);
+        }
+
+        // Unstaged diff was empty: if the file is untracked and exists on disk, synthesize a preview diff.
+        let full_path = repo_root.join(rel_path);
+        if full_path.is_file() && Self::is_untracked(repo_root, rel_path)? {
+            return build_untracked_diff(&full_path, rel_path);
+        }
+
+        Ok(String::new())
+    }
+
+    /// Stages a single file (modified, added, untracked, or deleted).
+    pub fn stage_file(repo_root: &Path, rel_path: &str) -> Result<(), String> {
+        let out = run_git(repo_root, &["add", "--", rel_path])?;
+        if out.success {
+            Ok(())
+        } else {
+            Err(error_or_default(&out, &format!("Failed to stage {rel_path}")))
+        }
+    }
+
+    /// Unstages a single file, handling both normal repos (`git reset HEAD --`)
+    /// and unborn repos with no commits yet (`git rm --cached --`).
+    pub fn unstage_file(repo_root: &Path, rel_path: &str) -> Result<(), String> {
+        let has_head = Self::has_head(repo_root)?;
+        let out = if has_head {
+            run_git(repo_root, &["reset", "HEAD", "--", rel_path])?
+        } else {
+            run_git(repo_root, &["rm", "--cached", "--", rel_path])?
+        };
+
+        if out.success {
+            Ok(())
+        } else {
+            Err(error_or_default(
+                &out,
+                &format!("Failed to unstage {rel_path}"),
+            ))
+        }
+    }
+
+    /// Stages all changes across the repository (`git add -A`).
+    pub fn stage_all(repo_root: &Path) -> Result<(), String> {
+        let out = run_git(repo_root, &["add", "-A"])?;
+        if out.success {
+            Ok(())
+        } else {
+            Err(error_or_default(&out, "Failed to stage all files"))
+        }
+    }
+
+    /// Discards unstaged changes for `rel_path`.
+    /// Removes untracked files via `git clean -f --` and restores tracked files via `git checkout --`.
+    pub fn discard_file(repo_root: &Path, rel_path: &str) -> Result<(), String> {
+        let out = if Self::is_untracked(repo_root, rel_path)? {
+            run_git(repo_root, &["clean", "-f", "--", rel_path])?
+        } else {
+            run_git(repo_root, &["checkout", "--", rel_path])?
+        };
+
+        if out.success {
+            Ok(())
+        } else {
+            Err(error_or_default(
+                &out,
+                &format!("Failed to discard changes in {rel_path}"),
+            ))
+        }
+    }
+
+    /// Creates a commit with `message`. Rejects empty or whitespace-only messages.
+    pub fn commit(repo_root: &Path, message: &str) -> Result<String, String> {
+        if message.trim().is_empty() {
+            return Err("Commit message cannot be empty.".to_string());
+        }
+
+        let out = run_git(repo_root, &["commit", "-m", message])?;
+        if out.success {
+            let summary = combine_output(&out.stdout, &out.stderr);
+            Ok(if summary.is_empty() {
+                "Committed successfully.".to_string()
+            } else {
+                summary
+            })
+        } else {
+            Err(error_or_default(&out, "git commit failed"))
+        }
+    }
+
+    /// Pushes commits to the configured upstream remote.
+    pub fn push(repo_root: &Path) -> Result<String, String> {
+        let out = run_git(repo_root, &["push"])?;
+        if out.success {
+            let summary = combine_output(&out.stdout, &out.stderr);
+            Ok(if summary.is_empty() {
+                "Push completed.".to_string()
+            } else {
+                summary
+            })
+        } else {
+            Err(error_or_default(&out, "git push failed"))
+        }
+    }
+
+    /// Pulls changes from the configured upstream remote.
+    pub fn pull(repo_root: &Path) -> Result<String, String> {
+        let out = run_git(repo_root, &["pull"])?;
+        if out.success {
+            let summary = combine_output(&out.stdout, &out.stderr);
+            Ok(if summary.is_empty() {
+                "Pull completed.".to_string()
+            } else {
+                summary
+            })
+        } else {
+            Err(error_or_default(&out, "git pull failed"))
+        }
+    }
+
+    fn has_head(repo_root: &Path) -> Result<bool, String> {
+        let out = run_git(repo_root, &["rev-parse", "--verify", "--quiet", "HEAD"])?;
+        Ok(out.success)
+    }
+
+    fn is_untracked(repo_root: &Path, rel_path: &str) -> Result<bool, String> {
+        let out = run_git(
+            repo_root,
+            &["status", "--porcelain=v1", "-uall", "--", rel_path],
+        )?;
+        if !out.success {
+            return Ok(false);
+        }
+        Ok(out
+            .stdout
+            .lines()
+            .any(|line| line.strip_suffix('\r').unwrap_or(line).starts_with("?? ")))
+    }
+}
+
+fn error_or_default(out: &GitCommandOutput, fallback: &str) -> String {
+    let combined = combine_output(&out.stdout, &out.stderr);
+    if combined.is_empty() {
+        fallback.to_string()
+    } else {
+        combined
+    }
+}
+
+/// Result emitted by [`GitWorker`] background operations.
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub enum GitTaskResult {
+    Snapshot(GitRepoSnapshot),
+    Diff {
+        path: String,
+        staged: bool,
+        result: Result<String, String>,
+    },
+    Action {
+        action: String,
+        result: Result<String, String>,
+    },
+}
+
+struct InFlightGuard(Arc<AtomicUsize>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Non-blocking channel-backed runner for executing Git operations off the UI thread.
+#[allow(dead_code)]
+pub struct GitWorker {
+    tx: mpsc::Sender<GitTaskResult>,
+    rx: mpsc::Receiver<GitTaskResult>,
+    in_flight: Arc<AtomicUsize>,
+}
+
+#[allow(dead_code)]
+impl Default for GitWorker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[allow(dead_code)]
+impl GitWorker {
+    pub fn new() -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            tx,
+            rx,
+            in_flight: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Returns `true` if one or more background Git tasks are currently running.
+    pub fn is_busy(&self) -> bool {
+        self.in_flight.load(Ordering::Acquire) > 0
+    }
+
+    /// Drains all completed background results without blocking.
+    pub fn poll_results(&self) -> Vec<GitTaskResult> {
+        let mut results = Vec::new();
+        while let Ok(item) = self.rx.try_recv() {
+            results.push(item);
+        }
+        results
+    }
+
+    pub fn request_snapshot(&self, dir: PathBuf) {
+        self.spawn_task(move |tx| {
+            let snap = GitClient::snapshot(&dir);
+            let _ = tx.send(GitTaskResult::Snapshot(snap));
+        });
+    }
+
+    pub fn request_diff(&self, repo_root: PathBuf, rel_path: String, staged: bool) {
+        self.spawn_task(move |tx| {
+            let result = GitClient::diff_file(&repo_root, &rel_path, staged);
+            let _ = tx.send(GitTaskResult::Diff {
+                path: rel_path,
+                staged,
+                result,
+            });
+        });
+    }
+
+    pub fn request_stage_file(&self, repo_root: PathBuf, rel_path: String) {
+        self.spawn_mutating_action("stage", repo_root, move |root| {
+            GitClient::stage_file(root, &rel_path).map(|()| format!("Staged {rel_path}"))
+        });
+    }
+
+    pub fn request_unstage_file(&self, repo_root: PathBuf, rel_path: String) {
+        self.spawn_mutating_action("unstage", repo_root, move |root| {
+            GitClient::unstage_file(root, &rel_path).map(|()| format!("Unstaged {rel_path}"))
+        });
+    }
+
+    pub fn request_stage_all(&self, repo_root: PathBuf) {
+        self.spawn_mutating_action("stage_all", repo_root, |root| {
+            GitClient::stage_all(root).map(|()| "Staged all changes.".to_string())
+        });
+    }
+
+    pub fn request_discard_file(&self, repo_root: PathBuf, rel_path: String) {
+        self.spawn_mutating_action("discard", repo_root, move |root| {
+            GitClient::discard_file(root, &rel_path).map(|()| format!("Discarded {rel_path}"))
+        });
+    }
+
+    pub fn request_commit(&self, repo_root: PathBuf, message: String) {
+        self.spawn_mutating_action("commit", repo_root, move |root| {
+            GitClient::commit(root, &message)
+        });
+    }
+
+    pub fn request_push(&self, repo_root: PathBuf) {
+        self.spawn_mutating_action("push", repo_root, GitClient::push);
+    }
+
+    pub fn request_pull(&self, repo_root: PathBuf) {
+        self.spawn_mutating_action("pull", repo_root, GitClient::pull);
+    }
+
+    fn spawn_mutating_action<F>(&self, action_name: &'static str, repo_root: PathBuf, op: F)
+    where
+        F: FnOnce(&Path) -> Result<String, String> + Send + 'static,
+    {
+        self.spawn_task(move |tx| {
+            let result = op(&repo_root);
+            let ok = result.is_ok();
+            let _ = tx.send(GitTaskResult::Action {
+                action: action_name.to_string(),
+                result,
+            });
+            if ok {
+                let snap = GitClient::snapshot(&repo_root);
+                let _ = tx.send(GitTaskResult::Snapshot(snap));
+            }
+        });
+    }
+
+    fn spawn_task<F>(&self, task: F)
+    where
+        F: FnOnce(&mpsc::Sender<GitTaskResult>) + Send + 'static,
+    {
+        let tx = self.tx.clone();
+        let counter = Arc::clone(&self.in_flight);
+        counter.fetch_add(1, Ordering::AcqRel);
+        std::thread::spawn(move || {
+            let _guard = InFlightGuard(counter);
+            task(&tx);
+        });
+    }
+}
+
+fn parse_porcelain_status(output: &str) -> (String, usize, usize, Vec<GitFileEntry>) {
+    let mut branch = String::new();
+    let mut ahead = 0usize;
+    let mut behind = 0usize;
+    let mut entries = Vec::new();
+
+    for raw_line in output.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(header) = line.strip_prefix("## ") {
+            let (b, a, bh) = parse_branch_header(header);
+            branch = b;
+            ahead = a;
+            behind = bh;
+            continue;
+        }
+        if let Some(entry) = parse_status_line(line) {
+            entries.push(entry);
+        }
+    }
+
+    if branch.is_empty() {
+        branch = "HEAD".to_string();
+    }
+
+    (branch, ahead, behind, entries)
+}
+
+fn parse_branch_header(header: &str) -> (String, usize, usize) {
+    if let Some(rest) = header
+        .strip_prefix("No commits yet on ")
+        .or_else(|| header.strip_prefix("Initial commit on "))
+    {
+        return (rest.trim().to_string(), 0, 0);
+    }
+
+    if header.starts_with("HEAD (no branch)") {
+        return ("HEAD (detached)".to_string(), 0, 0);
+    }
+
+    let mut ahead = 0usize;
+    let mut behind = 0usize;
+
+    let (branch_part, rest_opt) = match header.find("...") {
+        Some(idx) => (&header[..idx], Some(&header[idx + 3..])),
+        None => (header, None),
+    };
+
+    if let Some(rest) = rest_opt {
+        if let (Some(open), Some(close)) = (rest.find('['), rest.rfind(']')) {
+            if close > open {
+                let inside = &rest[open + 1..close];
+                for part in inside.split(',') {
+                    let trimmed = part.trim();
+                    if let Some(num) = trimmed.strip_prefix("ahead ") {
+                        if let Ok(n) = num.trim().parse::<usize>() {
+                            ahead = n;
+                        }
+                    } else if let Some(num) = trimmed.strip_prefix("behind ") {
+                        if let Ok(n) = num.trim().parse::<usize>() {
+                            behind = n;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (branch_part.trim().to_string(), ahead, behind)
+}
+
+fn parse_status_line(line: &str) -> Option<GitFileEntry> {
+    let bytes = line.as_bytes();
+    if bytes.len() < 4 || bytes[2] != b' ' {
+        return None;
+    }
+
+    let x = bytes[0] as char;
+    let y = bytes[1] as char;
+    let raw_path = &line[3..];
+
+    if x == '!' && y == '!' {
+        return None;
+    }
+
+    let (index_status, worktree_status) = if x == '?' && y == '?' {
+        (None, Some(GitFileStatus::Untracked))
+    } else if matches!(
+        (x, y),
+        ('D', 'D')
+            | ('A', 'U')
+            | ('U', 'D')
+            | ('U', 'A')
+            | ('D', 'U')
+            | ('A', 'A')
+            | ('U', 'U')
+    ) {
+        (
+            Some(GitFileStatus::Conflicted),
+            Some(GitFileStatus::Conflicted),
+        )
+    } else {
+        (map_status_char(x), map_status_char(y))
+    };
+
+    if index_status.is_none() && worktree_status.is_none() {
+        return None;
+    }
+
+    let is_rename_or_copy = matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C');
+    let path = if is_rename_or_copy {
+        unquote_git_path(extract_rename_target(raw_path))
+    } else {
+        unquote_git_path(raw_path)
+    };
+
+    Some(GitFileEntry {
+        path,
+        index_status,
+        worktree_status,
+    })
+}
+
+fn map_status_char(c: char) -> Option<GitFileStatus> {
+    match c {
+        ' ' => None,
+        'M' | 'T' => Some(GitFileStatus::Modified),
+        'A' => Some(GitFileStatus::Added),
+        'D' => Some(GitFileStatus::Deleted),
+        'R' | 'C' => Some(GitFileStatus::Renamed),
+        'U' => Some(GitFileStatus::Conflicted),
+        '?' => Some(GitFileStatus::Untracked),
+        _ => None,
+    }
+}
+
+fn extract_rename_target(raw: &str) -> &str {
+    let bytes = raw.as_bytes();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if in_quotes {
+            if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_quotes = true;
+            i += 1;
+            continue;
+        }
+        if b == b' ' && raw[i..].starts_with(" -> ") {
+            return &raw[i + 4..];
+        }
+        i += 1;
+    }
+
+    raw
+}
+
+fn unquote_git_path(raw: &str) -> String {
+    if !(raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2) {
+        return raw.to_string();
+    }
+
+    let bytes = &raw.as_bytes()[1..raw.len() - 1];
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 1;
+            match bytes[i] {
+                b'n' => out.push(b'\n'),
+                b'r' => out.push(b'\r'),
+                b't' => out.push(b'\t'),
+                b'\\' => out.push(b'\\'),
+                b'"' => out.push(b'"'),
+                b'a' => out.push(0x07),
+                b'b' => out.push(0x08),
+                b'f' => out.push(0x0C),
+                b'v' => out.push(0x0B),
+                b'0'..=b'7' => {
+                    let mut val = (bytes[i] - b'0') as u16;
+                    let mut digits = 1;
+                    while digits < 3 && i + 1 < bytes.len() && (b'0'..=b'7').contains(&bytes[i + 1])
+                    {
+                        i += 1;
+                        val = val * 8 + (bytes[i] - b'0') as u16;
+                        digits += 1;
+                    }
+                    out.push((val & 0xFF) as u8);
+                }
+                other => out.push(other),
+            }
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+fn parse_log_output(output: &str) -> Vec<GitCommitInfo> {
+    let mut commits = Vec::new();
+    for raw_line in output.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.splitn(4, '\x1f');
+        let Some(hash) = parts.next() else {
+            continue;
+        };
+        let Some(author) = parts.next() else {
+            continue;
+        };
+        let Some(date) = parts.next() else {
+            continue;
+        };
+        let message = parts.next().unwrap_or("");
+
+        commits.push(GitCommitInfo {
+            hash: hash.to_string(),
+            author: author.to_string(),
+            date: date.to_string(),
+            message: message.to_string(),
+        });
+    }
+    commits
+}
+
+fn build_untracked_diff(full_path: &Path, rel_path: &str) -> Result<String, String> {
+    let meta = std::fs::metadata(full_path)
+        .map_err(|e| format!("Failed to inspect untracked file {rel_path}: {e}"))?;
+    let total_size = meta.len();
+
+    let file = File::open(full_path)
+        .map_err(|e| format!("Failed to open untracked file {rel_path}: {e}"))?;
+    let mut buf = Vec::new();
+    file.take(MAX_UNTRACKED_PREVIEW_BYTES)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Failed to read untracked file {rel_path}: {e}"))?;
+
+    let mut diff = format!(
+        "diff --git a/{rel_path} b/{rel_path}\nnew file mode 100644\n"
+    );
+
+    if buf.is_empty() {
+        diff.push_str("--- /dev/null\n");
+        diff.push_str(&format!("+++ b/{rel_path}\n"));
+        diff.push_str("\\ (empty untracked file)\n");
+        return Ok(diff);
+    }
+
+    let sample_len = buf.len().min(8192);
+    if buf[..sample_len].contains(&0) {
+        diff.push_str(&format!(
+            "Binary file {rel_path} (untracked, {total_size} bytes)\n"
+        ));
+        return Ok(diff);
+    }
+
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines: Vec<&str> = Vec::new();
+    let mut truncated_lines = false;
+    for (idx, line) in text.lines().enumerate() {
+        if idx >= MAX_UNTRACKED_PREVIEW_LINES {
+            truncated_lines = true;
+            break;
+        }
+        lines.push(line.strip_suffix('\r').unwrap_or(line));
+    }
+
+    let byte_truncated = total_size > MAX_UNTRACKED_PREVIEW_BYTES;
+    diff.push_str("--- /dev/null\n");
+    diff.push_str(&format!("+++ b/{rel_path}\n"));
+    diff.push_str(&format!("@@ -0,0 +1,{} @@\n", lines.len()));
+    for line in &lines {
+        diff.push('+');
+        diff.push_str(line);
+        diff.push('\n');
+    }
+
+    if truncated_lines || byte_truncated {
+        diff.push_str(&format!(
+            "\\ ... (preview truncated at {} lines / {} bytes)\n",
+            lines.len(),
+            buf.len()
+        ));
+    }
+
+    Ok(diff)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+    use std::time::{Duration, Instant};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "litepy_git_test_{}_{}_{}",
+                prefix,
+                std::process::id(),
+                id
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temp test dir");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn test_parse_branch_headers() {
+        assert_eq!(
+            parse_branch_header("No commits yet on main"),
+            ("main".to_string(), 0, 0)
+        );
+        assert_eq!(
+            parse_branch_header("Initial commit on master"),
+            ("master".to_string(), 0, 0)
+        );
+        assert_eq!(
+            parse_branch_header("HEAD (no branch)"),
+            ("HEAD (detached)".to_string(), 0, 0)
+        );
+        assert_eq!(
+            parse_branch_header("main...origin/main [ahead 3, behind 2]"),
+            ("main".to_string(), 3, 2)
+        );
+        assert_eq!(
+            parse_branch_header("dev...origin/dev [ahead 5]"),
+            ("dev".to_string(), 5, 0)
+        );
+        assert_eq!(
+            parse_branch_header("release...origin/release [behind 1]"),
+            ("release".to_string(), 0, 1)
+        );
+        assert_eq!(
+            parse_branch_header("feature/中文分支...origin/feature/中文分支 [gone]"),
+            ("feature/中文分支".to_string(), 0, 0)
+        );
+    }
+
+    #[test]
+    fn test_parse_porcelain_status_chinese_spaces_renames_and_conflicts() {
+        let sample = [
+            "## main...origin/main [ahead 2, behind 1]",
+            " M src/main.rs",
+            "M  src/my file.rs",
+            "AM 中文目录/测试 脚本.py",
+            "D  removed.txt",
+            "?? 新增文档/说明.md",
+            "R  old name.py -> new name.py",
+            "R  \"old -> 1.py\" -> \"中文 -> 2.py\"",
+            "UU conflict.rs",
+            "!! ignored.log",
+        ]
+        .join("\r\n");
+
+        let (branch, ahead, behind, entries) = parse_porcelain_status(&sample);
+        assert_eq!(branch, "main");
+        assert_eq!(ahead, 2);
+        assert_eq!(behind, 1);
+        assert_eq!(entries.len(), 8);
+
+        assert_eq!(
+            entries[0],
+            GitFileEntry {
+                path: "src/main.rs".to_string(),
+                index_status: None,
+                worktree_status: Some(GitFileStatus::Modified),
+            }
+        );
+        assert_eq!(
+            entries[1],
+            GitFileEntry {
+                path: "src/my file.rs".to_string(),
+                index_status: Some(GitFileStatus::Modified),
+                worktree_status: None,
+            }
+        );
+        assert_eq!(
+            entries[2],
+            GitFileEntry {
+                path: "中文目录/测试 脚本.py".to_string(),
+                index_status: Some(GitFileStatus::Added),
+                worktree_status: Some(GitFileStatus::Modified),
+            }
+        );
+        assert_eq!(
+            entries[3],
+            GitFileEntry {
+                path: "removed.txt".to_string(),
+                index_status: Some(GitFileStatus::Deleted),
+                worktree_status: None,
+            }
+        );
+        assert_eq!(
+            entries[4],
+            GitFileEntry {
+                path: "新增文档/说明.md".to_string(),
+                index_status: None,
+                worktree_status: Some(GitFileStatus::Untracked),
+            }
+        );
+        assert_eq!(
+            entries[5],
+            GitFileEntry {
+                path: "new name.py".to_string(),
+                index_status: Some(GitFileStatus::Renamed),
+                worktree_status: None,
+            }
+        );
+        assert_eq!(
+            entries[6],
+            GitFileEntry {
+                path: "中文 -> 2.py".to_string(),
+                index_status: Some(GitFileStatus::Renamed),
+                worktree_status: None,
+            }
+        );
+        assert_eq!(
+            entries[7],
+            GitFileEntry {
+                path: "conflict.rs".to_string(),
+                index_status: Some(GitFileStatus::Conflicted),
+                worktree_status: Some(GitFileStatus::Conflicted),
+            }
+        );
+    }
+
+    #[test]
+    fn test_unquote_git_path_octal_and_escapes() {
+        assert_eq!(unquote_git_path("plain/path.rs"), "plain/path.rs");
+        assert_eq!(
+            unquote_git_path("\"dir/\\\"quoted\\\" \\\\ file.txt\""),
+            "dir/\"quoted\" \\ file.txt"
+        );
+        // UTF-8 octal for "中文.py": 中 = \344\270\255, 文 = \346\226\207
+        assert_eq!(
+            unquote_git_path("\"\\344\\270\\255\\346\\226\\207.py\""),
+            "中文.py"
+        );
+    }
+
+    #[test]
+    fn test_parse_log_output() {
+        let log = "a1b2c3d\x1fAlice\x1f2 hours ago\x1fFix parser bug\n\
+                   e4f5g6h\x1f张三\x1f3 days ago\x1f初始化项目\n";
+        let commits = parse_log_output(log);
+        assert_eq!(commits.len(), 2);
+        assert_eq!(commits[0].hash, "a1b2c3d");
+        assert_eq!(commits[0].author, "Alice");
+        assert_eq!(commits[0].date, "2 hours ago");
+        assert_eq!(commits[0].message, "Fix parser bug");
+        assert_eq!(commits[1].author, "张三");
+        assert_eq!(commits[1].message, "初始化项目");
+    }
+
+    #[test]
+    fn test_build_untracked_diff_truncation_and_binary() {
+        let dir = TempDirGuard::new("untracked_diff");
+
+        // Large text file (>500 lines)
+        let long_path = dir.path().join("long.txt");
+        let content: String = (1..=600).map(|i| format!("line {i}\n")).collect();
+        std::fs::write(&long_path, content).unwrap();
+        let diff = build_untracked_diff(&long_path, "long.txt").unwrap();
+        assert!(diff.contains("@@ -0,0 +1,500 @@"));
+        assert!(diff.contains("+line 1\n"));
+        assert!(diff.contains("+line 500\n"));
+        assert!(!diff.contains("+line 501\n"));
+        assert!(diff.contains("preview truncated"));
+
+        // Binary file
+        let bin_path = dir.path().join("data.bin");
+        std::fs::write(&bin_path, [0u8, 1, 2, 3, 255]).unwrap();
+        let bin_diff = build_untracked_diff(&bin_path, "data.bin").unwrap();
+        assert!(bin_diff.contains("Binary file data.bin"));
+    }
+
+    #[test]
+    fn test_snapshot_non_repo() {
+        let dir = TempDirGuard::new("non_repo");
+        let snap = GitClient::snapshot(dir.path());
+        assert!(!snap.is_repo);
+        assert!(snap.root.is_none());
+        assert!(snap.entries.is_empty());
+        assert!(snap.recent_commits.is_empty());
+        assert!(snap.error.is_none());
+    }
+
+    #[test]
+    fn test_end_to_end_git_workflow() {
+        let dir = TempDirGuard::new("e2e");
+        let repo = dir.path();
+
+        assert!(run_git(repo, &["init"]).unwrap().success);
+        assert!(run_git(repo, &["config", "user.name", "LitePy Tester"])
+            .unwrap()
+            .success);
+        assert!(
+            run_git(repo, &["config", "user.email", "tester@litepy.local"])
+                .unwrap()
+                .success
+        );
+        assert!(run_git(repo, &["config", "commit.gpgsign", "false"])
+            .unwrap()
+            .success);
+        assert!(run_git(repo, &["config", "core.autocrlf", "false"])
+            .unwrap()
+            .success);
+
+        // Unborn snapshot
+        let snap0 = GitClient::snapshot(repo);
+        assert!(snap0.is_repo);
+        assert!(snap0.root.is_some());
+        assert!(snap0.recent_commits.is_empty());
+        assert!(snap0.error.is_none());
+
+        // Create ASCII and Chinese-named files
+        let hello = repo.join("hello.py");
+        std::fs::write(&hello, "print('hello')\nx = 42\n").unwrap();
+        let cn_dir = repo.join("中文目录");
+        std::fs::create_dir_all(&cn_dir).unwrap();
+        let cn_file = cn_dir.join("测试 文件.py");
+        std::fs::write(&cn_file, "# 中文注释\nprint('你好')\n").unwrap();
+
+        let snap1 = GitClient::snapshot(repo);
+        assert!(snap1
+            .entries
+            .iter()
+            .any(|e| e.path == "hello.py" && e.worktree_status == Some(GitFileStatus::Untracked)));
+        assert!(snap1.entries.iter().any(|e| {
+            e.path == "中文目录/测试 文件.py"
+                && e.worktree_status == Some(GitFileStatus::Untracked)
+        }));
+
+        // Synthetic diff for untracked file
+        let untracked_diff = GitClient::diff_file(repo, "hello.py", false).unwrap();
+        assert!(untracked_diff.contains("+print('hello')"));
+        assert!(untracked_diff.contains("+x = 42"));
+
+        // Stage & inspect staged diff on unborn repo
+        GitClient::stage_file(repo, "hello.py").unwrap();
+        let staged_diff = GitClient::diff_file(repo, "hello.py", true).unwrap();
+        assert!(staged_diff.contains("+print('hello')"));
+
+        // Unstage on unborn repo (exercises `git rm --cached`)
+        GitClient::unstage_file(repo, "hello.py").unwrap();
+        let snap_unstaged = GitClient::snapshot(repo);
+        assert!(snap_unstaged.entries.iter().any(|e| {
+            e.path == "hello.py"
+                && e.index_status.is_none()
+                && e.worktree_status == Some(GitFileStatus::Untracked)
+        }));
+
+        // Stage all & reject empty commit message
+        GitClient::stage_all(repo).unwrap();
+        assert!(GitClient::commit(repo, "   \n\t ").is_err());
+
+        // Commit successfully
+        let commit_msg = "Initial commit: 添加示例脚本";
+        let commit_out = GitClient::commit(repo, commit_msg).unwrap();
+        assert!(!commit_out.is_empty());
+
+        let snap2 = GitClient::snapshot(repo);
+        assert!(snap2.entries.is_empty());
+        assert_eq!(snap2.recent_commits.len(), 1);
+        assert_eq!(snap2.recent_commits[0].message, commit_msg);
+        assert_eq!(snap2.recent_commits[0].author, "LitePy Tester");
+
+        // Modify tracked file -> diff -> stage -> unstage (with HEAD) -> discard
+        std::fs::write(&hello, "print('hello world')\nx = 99\n").unwrap();
+        let mod_diff = GitClient::diff_file(repo, "hello.py", false).unwrap();
+        assert!(mod_diff.contains("-print('hello')"));
+        assert!(mod_diff.contains("+print('hello world')"));
+
+        GitClient::stage_file(repo, "hello.py").unwrap();
+        let snap_staged = GitClient::snapshot(repo);
+        assert!(snap_staged.entries.iter().any(|e| {
+            e.path == "hello.py"
+                && e.index_status == Some(GitFileStatus::Modified)
+                && e.worktree_status.is_none()
+        }));
+
+        GitClient::unstage_file(repo, "hello.py").unwrap();
+        let snap_after_reset = GitClient::snapshot(repo);
+        assert!(snap_after_reset.entries.iter().any(|e| {
+            e.path == "hello.py"
+                && e.index_status.is_none()
+                && e.worktree_status == Some(GitFileStatus::Modified)
+        }));
+
+        GitClient::discard_file(repo, "hello.py").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&hello).unwrap(),
+            "print('hello')\nx = 42\n"
+        );
+
+        // Discard an untracked file via `git clean -f`
+        let junk = repo.join("temp_untracked.txt");
+        std::fs::write(&junk, "discard me").unwrap();
+        assert!(junk.exists());
+        GitClient::discard_file(repo, "temp_untracked.txt").unwrap();
+        assert!(!junk.exists());
+
+        // Verify GitWorker non-blocking snapshot
+        let worker = GitWorker::new();
+        worker.request_snapshot(repo.to_path_buf());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut got_snapshot = None;
+        while Instant::now() < deadline {
+            for res in worker.poll_results() {
+                if let GitTaskResult::Snapshot(s) = res {
+                    got_snapshot = Some(s);
+                }
+            }
+            if got_snapshot.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let async_snap = got_snapshot.expect("GitWorker should return snapshot");
+        assert!(async_snap.is_repo);
+        assert_eq!(async_snap.recent_commits.len(), 1);
+    }
+}

@@ -1,0 +1,610 @@
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::types::SearchMatch;
+
+/// Default directory names skipped when browsing or searching a workspace.
+pub const DEFAULT_IGNORED_DIRS: &[&str] = &[
+    ".git",
+    "target",
+    "__pycache__",
+    "node_modules",
+    ".venv",
+    ".mypy_cache",
+    ".pytest_cache",
+];
+
+/// Maximum file size (2 MiB) scanned during workspace text search.
+pub const MAX_SEARCH_FILE_SIZE: u64 = 2 * 1024 * 1024;
+
+/// Maximum number of characters preserved in `SearchMatch::line_text`.
+const MAX_MATCH_LINE_CHARS: usize = 400;
+
+/// Number of leading bytes inspected to detect binary files.
+const BINARY_SNIFF_BYTES: usize = 8192;
+
+/// A node in the workspace directory tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileTreeNode {
+    pub name: String,
+    pub path: PathBuf,
+    pub is_dir: bool,
+    pub children: Vec<FileTreeNode>,
+    pub loaded: bool,
+}
+
+impl FileTreeNode {
+    /// Creates a new directory node with unloaded children.
+    pub fn new_dir(name: String, path: PathBuf) -> Self {
+        Self {
+            name,
+            path,
+            is_dir: true,
+            children: Vec::new(),
+            loaded: false,
+        }
+    }
+
+    /// Creates a new file node (always marked loaded).
+    pub fn new_file(name: String, path: PathBuf) -> Self {
+        Self {
+            name,
+            path,
+            is_dir: false,
+            children: Vec::new(),
+            loaded: true,
+        }
+    }
+
+    /// Finds a node by path recursively (immutable).
+    pub fn find(&self, target: &Path) -> Option<&FileTreeNode> {
+        if self.path == target {
+            return Some(self);
+        }
+        if !self.is_dir {
+            return None;
+        }
+        for child in &self.children {
+            if let Some(found) = child.find(target) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    /// Finds a node by path recursively (mutable).
+    pub fn find_mut(&mut self, target: &Path) -> Option<&mut FileTreeNode> {
+        if self.path == target {
+            return Some(self);
+        }
+        if !self.is_dir {
+            return None;
+        }
+        for child in &mut self.children {
+            if let Some(found) = child.find_mut(target) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    fn collect_loaded_dirs(&self, out: &mut Vec<PathBuf>) {
+        if self.is_dir && self.loaded {
+            out.push(self.path.clone());
+            for child in &self.children {
+                child.collect_loaded_dirs(out);
+            }
+        }
+    }
+}
+
+/// Manages an opened project folder, its lazy file tree, and workspace text search.
+#[derive(Debug, Clone)]
+pub struct Workspace {
+    pub root: PathBuf,
+    pub tree: FileTreeNode,
+    pub ignored_dirs: BTreeSet<String>,
+}
+
+impl Workspace {
+    /// Opens a folder as the active workspace and loads its immediate top-level entries.
+    pub fn open_folder(root: PathBuf) -> Result<Self, String> {
+        if !root.exists() {
+            return Err(format!("Folder does not exist: {}", root.display()));
+        }
+        if !root.is_dir() {
+            return Err(format!("Path is not a directory: {}", root.display()));
+        }
+
+        let normalized_root = normalize_workspace_path(&root);
+        let root_name = normalized_root
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| normalized_root.display().to_string());
+
+        let ignored_dirs: BTreeSet<String> = DEFAULT_IGNORED_DIRS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+
+        let tree = FileTreeNode::new_dir(root_name, normalized_root.clone());
+        let mut ws = Self {
+            root: normalized_root.clone(),
+            tree,
+            ignored_dirs,
+        };
+        ws.load_children(&normalized_root)?;
+        Ok(ws)
+    }
+
+    /// Returns the workspace root path.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Returns the root of the file tree.
+    #[allow(dead_code)]
+    pub fn tree(&self) -> &FileTreeNode {
+        &self.tree
+    }
+
+    /// Returns a mutable reference to the root of the file tree.
+    #[allow(dead_code)]
+    pub fn tree_mut(&mut self) -> &mut FileTreeNode {
+        &mut self.tree
+    }
+
+    /// Returns whether a directory name is skipped by default.
+    pub fn is_ignored_dir(&self, name: &str) -> bool {
+        self.ignored_dirs.contains(name)
+    }
+
+    /// Computes a path relative to the workspace root, if `path` is inside it.
+    pub fn relative_path(&self, path: &Path) -> Option<PathBuf> {
+        let normalized = normalize_workspace_path(path);
+        normalized
+            .strip_prefix(&self.root)
+            .ok()
+            .map(Path::to_path_buf)
+    }
+
+    /// Loads (or reloads) the direct children of `dir` in the file tree.
+    /// Folders are sorted before files, alphabetically (case-insensitive with exact tie-break).
+    pub fn load_children(&mut self, dir: &Path) -> Result<(), String> {
+        let normalized = normalize_workspace_path(dir);
+        let children = read_sorted_dir_entries(&normalized, &self.ignored_dirs)?;
+
+        if let Some(node) = self.tree.find_mut(&normalized) {
+            if !node.is_dir {
+                return Err(format!("Node is not a directory: {}", normalized.display()));
+            }
+            node.children = children;
+            node.loaded = true;
+            Ok(())
+        } else {
+            Err(format!(
+                "Directory is not present in workspace tree: {}",
+                normalized.display()
+            ))
+        }
+    }
+
+    /// Loads `dir`'s children only if the directory node has not yet been loaded.
+    pub fn ensure_loaded(&mut self, dir: &Path) -> Result<(), String> {
+        let normalized = normalize_workspace_path(dir);
+        let needs_load = match self.tree.find(&normalized) {
+            Some(node) if node.is_dir => !node.loaded,
+            Some(_) => return Ok(()),
+            None => {
+                return Err(format!(
+                    "Directory is not present in workspace tree: {}",
+                    normalized.display()
+                ))
+            }
+        };
+        if needs_load {
+            self.load_children(&normalized)?;
+        }
+        Ok(())
+    }
+
+    /// Refreshes the workspace tree from disk while preserving previously expanded directories.
+    pub fn refresh(&mut self) -> Result<(), String> {
+        let mut previously_loaded = Vec::new();
+        self.tree.collect_loaded_dirs(&mut previously_loaded);
+
+        // Sort by depth (shallowest first) so parents exist before children are re-loaded.
+        previously_loaded.sort_by_key(|p| p.components().count());
+
+        self.tree.children.clear();
+        self.tree.loaded = false;
+        self.load_children(&self.root.clone())?;
+
+        for dir in previously_loaded {
+            if dir == self.root {
+                continue;
+            }
+            if dir.is_dir() {
+                let _ = self.load_children(&dir);
+            }
+        }
+        Ok(())
+    }
+
+    /// Searches all non-ignored, non-binary files (<= 2 MiB) under the workspace root for `query`.
+    pub fn search_text(
+        &self,
+        query: &str,
+        case_sensitive: bool,
+        max_results: usize,
+    ) -> Vec<SearchMatch> {
+        if query.is_empty() || max_results == 0 {
+            return Vec::new();
+        }
+
+        let needle = if case_sensitive {
+            query.to_string()
+        } else {
+            query.to_lowercase()
+        };
+
+        let mut results = Vec::new();
+        self.search_dir_recursive(&self.root, &needle, case_sensitive, max_results, &mut results);
+        results
+    }
+
+    fn search_dir_recursive(
+        &self,
+        dir: &Path,
+        needle: &str,
+        case_sensitive: bool,
+        max_results: usize,
+        results: &mut Vec<SearchMatch>,
+    ) {
+        if results.len() >= max_results {
+            return;
+        }
+
+        let read_dir = match fs::read_dir(dir) {
+            Ok(rd) => rd,
+            Err(_) => return,
+        };
+
+        let mut entries: Vec<(bool, String, PathBuf)> = Vec::new();
+        for entry in read_dir.flatten() {
+            let file_type = match entry.file_type() {
+                Ok(ft) => ft,
+                Err(_) => continue,
+            };
+            // Skip symlinks to prevent directory cycles.
+            if file_type.is_symlink() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let is_dir = file_type.is_dir();
+            if is_dir && self.is_ignored_dir(&name) {
+                continue;
+            }
+            entries.push((is_dir, name, entry.path()));
+        }
+
+        // Deterministic traversal order: folders before files, alphabetical.
+        entries.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+
+        for (is_dir, _name, path) in entries {
+            if results.len() >= max_results {
+                break;
+            }
+            if is_dir {
+                self.search_dir_recursive(&path, needle, case_sensitive, max_results, results);
+            } else {
+                search_file(&path, needle, case_sensitive, max_results, results);
+            }
+        }
+    }
+}
+
+fn read_sorted_dir_entries(
+    dir: &Path,
+    ignored_dirs: &BTreeSet<String>,
+) -> Result<Vec<FileTreeNode>, String> {
+    let read_dir = fs::read_dir(dir)
+        .map_err(|e| format!("Failed to read directory {}: {}", dir.display(), e))?;
+
+    let mut children = Vec::new();
+    for entry in read_dir {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_dir = entry
+            .file_type()
+            .map(|ft| ft.is_dir())
+            .unwrap_or_else(|_| path.is_dir());
+
+        if is_dir && ignored_dirs.contains(&name) {
+            continue;
+        }
+
+        if is_dir {
+            children.push(FileTreeNode::new_dir(name, path));
+        } else {
+            children.push(FileTreeNode::new_file(name, path));
+        }
+    }
+
+    // Sort folders before files, then alphabetically (case-insensitive with exact tie-break).
+    children.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
+    Ok(children)
+}
+
+fn search_file(
+    path: &Path,
+    needle: &str,
+    case_sensitive: bool,
+    max_results: usize,
+    results: &mut Vec<SearchMatch>,
+) {
+    let metadata = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(_) => return,
+    };
+    if !metadata.is_file() || metadata.len() > MAX_SEARCH_FILE_SIZE {
+        return;
+    }
+
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(_) => return,
+    };
+    if is_likely_binary(&bytes) {
+        return;
+    }
+
+    let text = String::from_utf8_lossy(&bytes);
+    let normalized_path = normalize_workspace_path(path);
+
+    for (line_idx, raw_line) in text.lines().enumerate() {
+        if results.len() >= max_results {
+            break;
+        }
+        let line_clean = raw_line.trim_end_matches('\r');
+        let haystack = if case_sensitive {
+            std::borrow::Cow::Borrowed(line_clean)
+        } else {
+            std::borrow::Cow::Owned(line_clean.to_lowercase())
+        };
+
+        let mut search_from = 0usize;
+        while search_from <= haystack.len() {
+            let Some(rel_pos) = haystack[search_from..].find(needle) else {
+                break;
+            };
+            let match_byte_pos = search_from + rel_pos;
+            let column = haystack[..match_byte_pos].chars().count() + 1;
+
+            results.push(SearchMatch {
+                file: normalized_path.clone(),
+                line: line_idx + 1,
+                column,
+                line_text: truncate_chars(line_clean, MAX_MATCH_LINE_CHARS),
+            });
+
+            if results.len() >= max_results {
+                break;
+            }
+
+            let step = needle.len().max(1);
+            search_from = match_byte_pos + step;
+        }
+    }
+}
+
+/// Heuristic binary file detector: returns `true` if the leading chunk contains NUL bytes.
+pub(crate) fn is_likely_binary(bytes: &[u8]) -> bool {
+    let sample_len = bytes.len().min(BINARY_SNIFF_BYTES);
+    bytes[..sample_len].contains(&0)
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let truncated: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{truncated}...")
+    } else {
+        truncated
+    }
+}
+
+/// Normalizes a filesystem path and removes Windows `\\?\` verbatim prefixes so paths
+/// display cleanly and match consistently across workspace, editor, Git, and DAP.
+pub(crate) fn normalize_workspace_path(path: &Path) -> PathBuf {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| {
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+        }
+    });
+    strip_verbatim_prefix(resolved)
+}
+
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn make_temp_dir(label: &str) -> PathBuf {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "litepy_ws_test_{}_{}_{}",
+            std::process::id(),
+            label,
+            id
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    #[test]
+    fn test_open_folder_sorts_and_skips_ignored_dirs() {
+        let root = make_temp_dir("sort_ignore");
+        fs::create_dir_all(root.join("zeta_dir")).unwrap();
+        fs::create_dir_all(root.join("Alpha_dir")).unwrap();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join("target")).unwrap();
+        fs::create_dir_all(root.join("__pycache__")).unwrap();
+        fs::create_dir_all(root.join("node_modules")).unwrap();
+        fs::create_dir_all(root.join(".venv")).unwrap();
+        fs::write(root.join("b.py"), "print('b')\n").unwrap();
+        fs::write(root.join("a.rs"), "fn main() {}\n").unwrap();
+        fs::write(root.join("Alpha_dir").join("nested.py"), "x = 1\n").unwrap();
+
+        let mut ws = Workspace::open_folder(root.clone()).expect("open workspace");
+        assert!(ws.tree.loaded);
+
+        let names: Vec<(&str, bool)> = ws
+            .tree
+            .children
+            .iter()
+            .map(|n| (n.name.as_str(), n.is_dir))
+            .collect();
+
+        assert_eq!(
+            names,
+            vec![
+                ("Alpha_dir", true),
+                ("zeta_dir", true),
+                ("a.rs", false),
+                ("b.py", false),
+            ]
+        );
+
+        // Subdirectories are lazily loaded.
+        let alpha_path = ws.tree.children[0].path.clone();
+        assert!(!ws.tree.children[0].loaded);
+        ws.load_children(&alpha_path).expect("load subdir");
+        let alpha = ws.tree.find(&alpha_path).unwrap();
+        assert!(alpha.loaded);
+        assert_eq!(alpha.children.len(), 1);
+        assert_eq!(alpha.children[0].name, "nested.py");
+
+        // Refresh picks up new files and preserves loaded subdirectories.
+        fs::write(root.join("Alpha_dir").join("second.py"), "y = 2\n").unwrap();
+        ws.refresh().expect("refresh workspace");
+        let alpha_after = ws.tree.find(&alpha_path).unwrap();
+        assert!(alpha_after.loaded);
+        let alpha_names: Vec<&str> = alpha_after
+            .children
+            .iter()
+            .map(|n| n.name.as_str())
+            .collect();
+        assert_eq!(alpha_names, vec!["nested.py", "second.py"]);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_open_folder_errors_on_missing_or_file() {
+        let root = make_temp_dir("invalid");
+        let file = root.join("file.txt");
+        fs::write(&file, "hello").unwrap();
+
+        assert!(Workspace::open_folder(file).is_err());
+        assert!(Workspace::open_folder(root.join("does_not_exist")).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_search_text_case_and_skips_binary_and_large_files() {
+        let root = make_temp_dir("search");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("__pycache__")).unwrap();
+
+        fs::write(
+            root.join("src").join("main.py"),
+            "def Hello():\n    return 'hello world hello'\n",
+        )
+        .unwrap();
+        // Ignored dir should not be searched.
+        fs::write(root.join("__pycache__").join("cached.py"), "hello\n").unwrap();
+        // Binary file with NUL bytes should be skipped.
+        fs::write(root.join("binary.bin"), b"hello\0world\0hello").unwrap();
+        // Oversized file (> 2 MiB) should be skipped.
+        let mut oversized = vec![b'a'; (MAX_SEARCH_FILE_SIZE as usize) + 128];
+        oversized[..5].copy_from_slice(b"hello");
+        fs::write(root.join("huge.txt"), oversized).unwrap();
+
+        let ws = Workspace::open_folder(root.clone()).unwrap();
+
+        let ci = ws.search_text("hello", false, 50);
+        assert_eq!(ci.len(), 3);
+        assert_eq!(ci[0].line, 1);
+        assert_eq!(ci[0].column, 5);
+        assert_eq!(ci[1].line, 2);
+        assert_eq!(ci[1].column, 13);
+        assert_eq!(ci[2].line, 2);
+        assert_eq!(ci[2].column, 25);
+
+        let cs = ws.search_text("Hello", true, 50);
+        assert_eq!(cs.len(), 1);
+        assert_eq!(cs[0].line, 1);
+        assert_eq!(cs[0].column, 5);
+
+        let capped = ws.search_text("hello", false, 2);
+        assert_eq!(capped.len(), 2);
+
+        let empty = ws.search_text("", false, 50);
+        assert!(empty.is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_search_text_utf8_chinese_columns() {
+        let root = make_temp_dir("utf8");
+        fs::write(root.join("notes.txt"), "你好，世界！hello\n").unwrap();
+
+        let ws = Workspace::open_folder(root.clone()).unwrap();
+        let matches = ws.search_text("世界", false, 10);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].line, 1);
+        assert_eq!(matches[0].column, 4);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

@@ -1,0 +1,215 @@
+use crate::types::{AppSettings, OpenFolderBehavior};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_theme() -> String {
+    "strawberry-milk".to_string()
+}
+
+fn default_python_path() -> String {
+    AppSettings::default().python_path
+}
+
+fn default_font_size() -> f32 {
+    AppSettings::default().font_size
+}
+
+fn default_tab_size() -> usize {
+    AppSettings::default().tab_size
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PersistedConfig {
+    pub last_folder: Option<PathBuf>,
+    #[serde(default = "default_true")]
+    pub reopen_last_folder: bool,
+    pub open_folder_behavior: OpenFolderBehavior,
+    #[serde(default = "default_theme")]
+    pub ui_theme: String,
+    #[serde(default = "default_theme")]
+    pub syntax_theme: String,
+    #[serde(default = "default_python_path")]
+    pub python_path: String,
+    #[serde(default = "default_font_size")]
+    pub font_size: f32,
+    #[serde(default = "default_tab_size")]
+    pub tab_size: usize,
+}
+
+impl Default for PersistedConfig {
+    fn default() -> Self {
+        let app = AppSettings::default();
+        Self {
+            last_folder: None,
+            reopen_last_folder: true,
+            open_folder_behavior: OpenFolderBehavior::CurrentWindow,
+            ui_theme: default_theme(),
+            syntax_theme: default_theme(),
+            python_path: app.python_path,
+            font_size: app.font_size,
+            tab_size: app.tab_size,
+        }
+    }
+}
+
+/// Resolves the persistent config file path:
+/// `%APPDATA%\LitePy\config.json` -> `%USERPROFILE%\.litepy\config.json` -> `litepy_config.json`.
+#[allow(dead_code)]
+pub fn config_path() -> PathBuf {
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let trimmed = appdata.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("LitePy").join("config.json");
+        }
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+        let trimmed = profile.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join(".litepy").join("config.json");
+        }
+    }
+    PathBuf::from("litepy_config.json")
+}
+
+/// Loads persisted configuration from the default config location.
+/// Never panics; falls back to `PersistedConfig::default()` if missing or corrupt.
+#[allow(dead_code)]
+pub fn load_config() -> PersistedConfig {
+    load_config_from(&config_path())
+}
+
+/// Loads persisted configuration from an explicit path.
+/// Never panics; falls back to `PersistedConfig::default()` if missing or corrupt.
+pub fn load_config_from(path: &Path) -> PersistedConfig {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return PersistedConfig::default();
+    };
+    serde_json::from_str::<PersistedConfig>(&raw).unwrap_or_default()
+}
+
+/// Saves configuration as pretty JSON to the default config location.
+#[allow(dead_code)]
+pub fn save_config(cfg: &PersistedConfig) -> Result<(), String> {
+    save_config_to(&config_path(), cfg)
+}
+
+/// Saves configuration as pretty JSON to an explicit path, auto-creating parent directories.
+pub fn save_config_to(path: &Path, cfg: &PersistedConfig) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("无法创建配置目录 {}: {}", parent.display(), e))?;
+        }
+    }
+    let json = serde_json::to_string_pretty(cfg)
+        .map_err(|e| format!("序列化配置失败: {}", e))?;
+    fs::write(path, json).map_err(|e| format!("写入配置文件 {} 失败: {}", path.display(), e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "litepy_cfg_test_{}_{}_{}",
+            label,
+            std::process::id(),
+            nanos
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn test_roundtrip_with_chinese_path() {
+        let dir = unique_temp_dir("roundtrip");
+        let cfg_file = dir.join("nested").join("config.json");
+
+        let original = PersistedConfig {
+            last_folder: Some(PathBuf::from(r"F:\学习\编辑器\测试项目")),
+            reopen_last_folder: false,
+            open_folder_behavior: OpenFolderBehavior::Ask,
+            ui_theme: "emerald-forest".to_string(),
+            syntax_theme: "aurora-dark".to_string(),
+            python_path: r"D:\python3.9.10\python.exe".to_string(),
+            font_size: 16.0,
+            tab_size: 2,
+        };
+
+        save_config_to(&cfg_file, &original).expect("save_config_to should succeed");
+        assert!(cfg_file.is_file());
+
+        let loaded = load_config_from(&cfg_file);
+        assert_eq!(loaded, original);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_missing_and_corrupt_files_return_default() {
+        let dir = unique_temp_dir("missing_corrupt");
+        let missing = dir.join("does_not_exist.json");
+        assert_eq!(load_config_from(&missing), PersistedConfig::default());
+
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let corrupt = dir.join("corrupt.json");
+        fs::write(&corrupt, "{ not valid json !!!").expect("write corrupt file");
+        assert_eq!(load_config_from(&corrupt), PersistedConfig::default());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_partial_json_backward_compatibility() {
+        let dir = unique_temp_dir("partial");
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let partial = dir.join("partial.json");
+        fs::write(
+            &partial,
+            r#"{
+                "last_folder": "C:\\Projects\\中文目录",
+                "ui_theme": "matcha-pudding",
+                "font_size": 15.0
+            }"#,
+        )
+        .expect("write partial json");
+
+        let loaded = load_config_from(&partial);
+        assert_eq!(
+            loaded.last_folder,
+            Some(PathBuf::from(r"C:\Projects\中文目录"))
+        );
+        assert_eq!(loaded.ui_theme, "matcha-pudding");
+        assert_eq!(loaded.font_size, 15.0);
+        // Unspecified fields fall back cleanly to defaults.
+        assert!(loaded.reopen_last_folder);
+        assert_eq!(
+            loaded.open_folder_behavior,
+            OpenFolderBehavior::CurrentWindow
+        );
+        assert_eq!(loaded.syntax_theme, "strawberry-milk");
+        assert_eq!(loaded.python_path, "python");
+        assert_eq!(loaded.tab_size, 4);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_open_folder_behavior_labels() {
+        assert_eq!(OpenFolderBehavior::CurrentWindow.label(), "当前会话");
+        assert_eq!(OpenFolderBehavior::NewWindow.label(), "新会话");
+        assert_eq!(OpenFolderBehavior::Ask.label(), "每次询问");
+    }
+}
