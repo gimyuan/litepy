@@ -21,10 +21,14 @@ fn main() -> eframe::Result<()> {
         .filter(|arg| arg != "--empty")
         .map(PathBuf::from);
 
+    let startup_cfg = config::load_config();
+    let initial_width = startup_cfg.window_width.clamp(900.0, 3840.0);
+    let initial_height = startup_cfg.window_height.clamp(600.0, 2160.0);
+
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("LitePy")
-            .with_inner_size([1360.0, 860.0])
+            .with_inner_size([initial_width, initial_height])
             .with_min_inner_size([900.0, 600.0])
             .with_icon(Arc::new(create_app_icon())),
         centered: true,

@@ -24,6 +24,8 @@ pub enum GitPanelAction {
     UnstageFile(String),
     DiscardFile(String),
     OpenDiff { path: String, staged: bool },
+    OpenCommitDiff(String),
+    ResolveConflict { path: String, use_ours: bool },
 }
 
 #[derive(Default)]
@@ -767,15 +769,31 @@ pub fn show(
 
     ui.add_space(7.0);
 
+    let conflicted_entries: Vec<&GitFileEntry> = snapshot
+        .entries
+        .iter()
+        .filter(|e| {
+            e.index_status == Some(GitFileStatus::Conflicted)
+                || e.worktree_status == Some(GitFileStatus::Conflicted)
+        })
+        .collect();
     let staged_entries: Vec<&GitFileEntry> = snapshot
         .entries
         .iter()
-        .filter(|e| e.index_status.is_some())
+        .filter(|e| {
+            e.index_status.is_some()
+                && e.index_status != Some(GitFileStatus::Conflicted)
+                && e.worktree_status != Some(GitFileStatus::Conflicted)
+        })
         .collect();
     let unstaged_entries: Vec<&GitFileEntry> = snapshot
         .entries
         .iter()
-        .filter(|e| e.worktree_status.is_some())
+        .filter(|e| {
+            e.worktree_status.is_some()
+                && e.index_status != Some(GitFileStatus::Conflicted)
+                && e.worktree_status != Some(GitFileStatus::Conflicted)
+        })
         .collect();
 
     // Commit Q-style sub-card
@@ -892,6 +910,33 @@ pub fn show(
         .id_salt("git_panel_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            // Conflicted files sub-card (shown prominently whenever merge conflicts exist!)
+            if !conflicted_entries.is_empty() {
+                egui::Frame::none()
+                    .fill(pal.diff_del_bg)
+                    .stroke(Stroke::new(1.2_f32, pal.danger.gamma_multiply(0.55)))
+                    .rounding(Rounding::same(12.0))
+                    .inner_margin(Margin::symmetric(8.0, 7.0))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new(format!("合并冲突 ({})", conflicted_entries.len()))
+                                .size(11.5)
+                                .strong()
+                                .color(pal.danger),
+                        );
+                        ui.add_space(4.0);
+                        for entry in &conflicted_entries {
+                            if let Some(a) =
+                                render_conflict_row(ui, &entry.path, !state.busy, pal)
+                            {
+                                action = Some(a);
+                            }
+                        }
+                    });
+                ui.add_space(6.0);
+            }
+
             // Staged changes sub-card
             git_section_card(pal).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -1030,42 +1075,128 @@ pub fn show(
                         );
                     } else {
                         for c in &snapshot.recent_commits {
-                            egui::Frame::none()
-                                .fill(pal.bg_editor)
-                                .stroke(Stroke::new(1.0_f32, pal.border))
-                                .rounding(Rounding::same(8.0))
-                                .inner_margin(Margin::symmetric(8.0, 5.0))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(&c.hash)
-                                                .size(11.0)
-                                                .monospace()
-                                                .color(pal.accent),
-                                        );
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                ui.label(
-                                                    RichText::new(&c.date)
-                                                        .size(10.5)
-                                                        .color(pal.text_muted),
-                                                );
-                                            },
-                                        );
-                                    });
-                                    ui.label(
-                                        RichText::new(&c.message)
-                                            .size(11.5)
-                                            .color(pal.text_primary),
-                                    );
-                                    ui.label(
-                                        RichText::new(&c.author)
-                                            .size(10.5)
-                                            .color(pal.text_muted),
-                                    );
-                                });
+                            let row_w = ui.available_width();
+                            let (cr, c_resp) = ui.allocate_exact_size(
+                                Vec2::new(row_w, 54.0),
+                                if !state.busy {
+                                    Sense::click()
+                                } else {
+                                    Sense::hover()
+                                },
+                            );
+                            let hovered = c_resp.hovered();
+                            ui.painter().rect_filled(
+                                cr,
+                                Rounding::same(9.0),
+                                if hovered { pal.bg_hover } else { pal.bg_editor },
+                            );
+                            ui.painter().rect_stroke(
+                                cr,
+                                Rounding::same(9.0),
+                                Stroke::new(
+                                    1.0_f32,
+                                    if hovered {
+                                        pal.accent.gamma_multiply(0.55)
+                                    } else {
+                                        pal.border
+                                    },
+                                ),
+                            );
+
+                            // Top line: hash pill + right-aligned date
+                            let hash_y = cr.top() + 13.0;
+                            let hash_g = ui.fonts(|f| {
+                                f.layout_no_wrap(
+                                    c.hash.clone(),
+                                    FontId::monospace(10.5),
+                                    pal.accent,
+                                )
+                            });
+                            let hash_w = (hash_g.size().x + 10.0).ceil();
+                            let hash_r = Rect::from_center_size(
+                                Pos2::new(cr.left() + 8.0 + hash_w * 0.5, hash_y),
+                                Vec2::new(hash_w, 16.0),
+                            );
+                            ui.painter().rect_filled(
+                                hash_r,
+                                Rounding::same(5.0),
+                                pal.accent_soft,
+                            );
+                            theme::paint_galley_centered(
+                                ui.painter(),
+                                hash_r.center(),
+                                hash_g,
+                                pal.accent,
+                            );
+
+                            let date_g = ui.fonts(|f| {
+                                f.layout_no_wrap(
+                                    c.date.clone(),
+                                    FontId::proportional(10.0),
+                                    pal.text_muted,
+                                )
+                            });
+                            let date_x = (cr.right() - 8.0 - date_g.size().x).max(hash_r.right() + 6.0);
+                            theme::paint_galley_left_centered(
+                                ui.painter(),
+                                date_x,
+                                hash_y,
+                                date_g,
+                                pal.text_muted,
+                            );
+
+                            // Middle line: clipped commit message
+                            let msg_y = cr.top() + 30.0;
+                            let msg_g = ui.fonts(|f| {
+                                f.layout_no_wrap(
+                                    c.message.clone(),
+                                    FontId::proportional(11.5),
+                                    pal.text_primary,
+                                )
+                            });
+                            let msg_clip = Rect::from_min_max(
+                                Pos2::new(cr.left() + 8.0, cr.top() + 21.0),
+                                Pos2::new(cr.right() - 8.0, cr.top() + 40.0),
+                            );
+                            theme::paint_galley_left_centered(
+                                &ui.painter().with_clip_rect(msg_clip),
+                                cr.left() + 8.0,
+                                msg_y,
+                                msg_g,
+                                pal.text_primary,
+                            );
+
+                            // Bottom line: author
+                            let auth_y = cr.bottom() - 9.0;
+                            let auth_g = ui.fonts(|f| {
+                                f.layout_no_wrap(
+                                    c.author.clone(),
+                                    FontId::proportional(10.0),
+                                    pal.text_muted,
+                                )
+                            });
+                            let auth_clip = Rect::from_min_max(
+                                Pos2::new(cr.left() + 8.0, cr.bottom() - 17.0),
+                                Pos2::new(cr.right() - 8.0, cr.bottom()),
+                            );
+                            theme::paint_galley_left_centered(
+                                &ui.painter().with_clip_rect(auth_clip),
+                                cr.left() + 8.0,
+                                auth_y,
+                                auth_g,
+                                pal.text_muted,
+                            );
+
+                            if !state.busy
+                                && c_resp
+                                    .on_hover_text(format!(
+                                        "点击查看提交 {} 的完整差异\n{}",
+                                        c.hash, c.message
+                                    ))
+                                    .clicked()
+                            {
+                                action = Some(GitPanelAction::OpenCommitDiff(c.hash.clone()));
+                            }
                             ui.add_space(4.0);
                         }
                     }
@@ -1082,6 +1213,147 @@ fn git_section_card(pal: &ThemePalette) -> egui::Frame {
         .stroke(Stroke::new(1.0_f32, pal.border))
         .rounding(Rounding::same(12.0))
         .inner_margin(Margin::symmetric(8.0, 7.0))
+}
+
+fn render_conflict_row(
+    ui: &mut egui::Ui,
+    path: &str,
+    enabled: bool,
+    pal: &ThemePalette,
+) -> Option<GitPanelAction> {
+    let mut action = None;
+    let row_w = ui.available_width();
+    let (row_r, row_resp) = ui.allocate_exact_size(Vec2::new(row_w, 28.0), Sense::click());
+    if row_resp.hovered() || ui.rect_contains_pointer(row_r) {
+        ui.painter()
+            .rect_filled(row_r, Rounding::same(7.0), pal.bg_surface.gamma_multiply(0.65));
+    }
+
+    // Prominent `冲突` capsule badge
+    let badge_g = ui.fonts(|f| {
+        f.layout_no_wrap("冲突".to_string(), FontId::proportional(10.0), Color32::WHITE)
+    });
+    let badge_w = (badge_g.size().x + 10.0).ceil();
+    let badge_r = Rect::from_center_size(
+        Pos2::new(row_r.left() + 4.0 + badge_w * 0.5, row_r.center().y),
+        Vec2::new(badge_w, 18.0),
+    );
+    ui.painter()
+        .rect_filled(badge_r, Rounding::same(6.0), pal.danger);
+    theme::paint_galley_centered(ui.painter(), badge_r.center(), badge_g, Color32::WHITE);
+
+    // Always-visible `本地` (ours) & `远端` (theirs) pills on the right
+    let pill_w = 34.0;
+    let pill_gap = 4.0;
+    let pills_total_w = pill_w * 2.0 + pill_gap + 6.0;
+    let text_x = badge_r.right() + 6.0;
+    let text_max_w = (row_r.right() - pills_total_w - text_x).max(20.0);
+
+    let name_g = ui.fonts(|f| {
+        f.layout_no_wrap(path.to_string(), FontId::proportional(11.5), pal.text_primary)
+    });
+    let clip = Rect::from_min_max(
+        Pos2::new(text_x, row_r.top()),
+        Pos2::new(text_x + text_max_w, row_r.bottom()),
+    );
+    theme::paint_galley_left_centered(
+        &ui.painter().with_clip_rect(clip),
+        text_x,
+        row_r.center().y,
+        name_g,
+        pal.text_primary,
+    );
+
+    let theirs_r = Rect::from_center_size(
+        Pos2::new(row_r.right() - 4.0 - pill_w * 0.5, row_r.center().y),
+        Vec2::new(pill_w, 20.0),
+    );
+    let ours_r = Rect::from_center_size(
+        Pos2::new(theirs_r.left() - pill_gap - pill_w * 0.5, row_r.center().y),
+        Vec2::new(pill_w, 20.0),
+    );
+
+    let ours_resp = ui.interact(
+        ours_r,
+        ui.id().with(("conflict_ours", path)),
+        if enabled { Sense::click() } else { Sense::hover() },
+    );
+    let ours_fg = if enabled && ours_resp.hovered() {
+        Color32::WHITE
+    } else {
+        pal.accent
+    };
+    ui.painter().rect_filled(
+        ours_r,
+        Rounding::same(6.0),
+        if enabled && ours_resp.hovered() {
+            pal.accent
+        } else {
+            pal.accent_soft
+        },
+    );
+    let ours_g = ui.fonts(|f| f.layout_no_wrap("本地".to_string(), FontId::proportional(10.0), ours_fg));
+    theme::paint_galley_centered(ui.painter(), ours_r.center(), ours_g, ours_fg);
+
+    let theirs_resp = ui.interact(
+        theirs_r,
+        ui.id().with(("conflict_theirs", path)),
+        if enabled { Sense::click() } else { Sense::hover() },
+    );
+    let theirs_fg = if enabled && theirs_resp.hovered() {
+        Color32::WHITE
+    } else {
+        pal.secondary
+    };
+    ui.painter().rect_filled(
+        theirs_r,
+        Rounding::same(6.0),
+        if enabled && theirs_resp.hovered() {
+            pal.secondary
+        } else {
+            pal.secondary_soft
+        },
+    );
+    let theirs_g = ui.fonts(|f| {
+        f.layout_no_wrap("远端".to_string(), FontId::proportional(10.0), theirs_fg)
+    });
+    theme::paint_galley_centered(ui.painter(), theirs_r.center(), theirs_g, theirs_fg);
+
+    let mut pill_clicked = false;
+    if enabled
+        && ours_resp
+            .on_hover_text(format!("采用本地版本解决冲突 (git checkout --ours): {}", path))
+            .clicked()
+    {
+        action = Some(GitPanelAction::ResolveConflict {
+            path: path.to_string(),
+            use_ours: true,
+        });
+        pill_clicked = true;
+    } else if enabled
+        && theirs_resp
+            .on_hover_text(format!("采用远端版本解决冲突 (git checkout --theirs): {}", path))
+            .clicked()
+    {
+        action = Some(GitPanelAction::ResolveConflict {
+            path: path.to_string(),
+            use_ours: false,
+        });
+        pill_clicked = true;
+    }
+
+    if !pill_clicked
+        && row_resp
+            .on_hover_text(format!("查看冲突差异: {}", path))
+            .clicked()
+    {
+        action = Some(GitPanelAction::OpenDiff {
+            path: path.to_string(),
+            staged: false,
+        });
+    }
+
+    action
 }
 
 fn render_file_row(

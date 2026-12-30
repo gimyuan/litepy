@@ -2,6 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -92,16 +94,24 @@ struct FileIndex {
     module_doc: Option<String>,
 }
 
-/// Pure-Rust, lightweight code intelligence engine powering Ctrl+Click Go-to-Definition
-/// and Hover Tooltips for Python (with basic Rust support).
+type BgIndexMessage = (u64, PathBuf, HashMap<PathBuf, FileIndex>);
+
+/// Pure-Rust, lightweight code intelligence engine powering Ctrl+Click Go-to-Definition,
+/// Hover Tooltips, Autocomplete, and Editor Breadcrumbs for Python (with basic Rust support).
 #[derive(Debug, Default)]
 pub struct CodeIntel {
     workspace_root: Option<PathBuf>,
     python_path: String,
     sys_paths: Option<Vec<PathBuf>>,
     files: HashMap<PathBuf, FileIndex>,
+    /// Files modified via `update_buffer` since the latest background index started,
+    /// so fresher open-buffer edits are never overwritten by an older disk snapshot.
+    live_buffers: HashSet<PathBuf>,
     /// Lazily indexed external stdlib / site-packages `.py` files.
     external_files: HashMap<PathBuf, FileIndex>,
+    index_gen: u64,
+    indexing: bool,
+    bg_rx: Option<Receiver<BgIndexMessage>>,
 }
 
 impl CodeIntel {
@@ -112,7 +122,11 @@ impl CodeIntel {
             python_path: "python".to_string(),
             sys_paths: None,
             files: HashMap::new(),
+            live_buffers: HashSet::new(),
             external_files: HashMap::new(),
+            index_gen: 0,
+            indexing: false,
+            bg_rx: None,
         }
     }
 
@@ -131,14 +145,98 @@ impl CodeIntel {
         }
     }
 
-    /// Indexes all `.py` and `.rs` files under `root`, skipping ignored dirs and files > 2 MiB.
+    /// Indexes all `.py` and `.rs` files under `root` synchronously (useful in unit tests).
+    #[allow(dead_code)]
     pub fn index_workspace(&mut self, root: &Path) {
         let norm_root = normalize_path(root);
+        self.index_gen = self.index_gen.wrapping_add(1);
+        self.indexing = false;
+        self.bg_rx = None;
         self.workspace_root = Some(norm_root.clone());
         self.files.clear();
+        self.live_buffers.clear();
         if norm_root.is_dir() {
-            self.walk_and_index(&norm_root);
+            walk_and_index_into(&norm_root, &mut self.files);
         }
+    }
+
+    /// Spawns a non-blocking background thread to walk and index all `.py`/`.rs` files under `root`.
+    /// Call `poll_background_index()` periodically from the UI loop to merge results with 0 ms freeze.
+    pub fn start_background_index(&mut self, root: PathBuf) {
+        let norm_root = normalize_path(&root);
+        self.index_gen = self.index_gen.wrapping_add(1);
+        let gen = self.index_gen;
+        let switching_root = self.workspace_root.as_deref() != Some(norm_root.as_path());
+        self.workspace_root = Some(norm_root.clone());
+        if switching_root {
+            self.files.clear();
+            self.live_buffers.clear();
+        }
+
+        if !norm_root.is_dir() {
+            self.indexing = false;
+            self.bg_rx = None;
+            return;
+        }
+
+        let (tx, rx) = mpsc::channel();
+        self.bg_rx = Some(rx);
+        self.indexing = true;
+
+        let root_for_thread = norm_root;
+        thread::spawn(move || {
+            let mut indexed = HashMap::new();
+            walk_and_index_into(&root_for_thread, &mut indexed);
+            let _ = tx.send((gen, root_for_thread, indexed));
+        });
+    }
+
+    /// Non-blocking poll for background workspace indexing completion.
+    /// Merges results if the generation matches while preserving fresher `update_buffer` entries.
+    /// Returns `true` when new workspace index data was merged.
+    pub fn poll_background_index(&mut self) -> bool {
+        let Some(ref rx) = self.bg_rx else {
+            return false;
+        };
+
+        let mut latest: Option<BgIndexMessage> = None;
+        let mut disconnected = false;
+        loop {
+            match rx.try_recv() {
+                Ok(msg) => latest = Some(msg),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+
+        if let Some((gen, root, mut bg_files)) = latest {
+            self.bg_rx = None;
+            self.indexing = false;
+            if gen == self.index_gen {
+                self.workspace_root = Some(root);
+                // Preserve fresher open-buffer edits from `update_buffer`.
+                for live_path in &self.live_buffers {
+                    if let Some(fresh) = self.files.get(live_path) {
+                        bg_files.insert(live_path.clone(), fresh.clone());
+                    }
+                }
+                self.files = bg_files;
+                return true;
+            }
+        } else if disconnected {
+            self.bg_rx = None;
+            self.indexing = false;
+        }
+
+        false
+    }
+
+    /// Returns whether a background workspace index job is currently running.
+    pub fn is_indexing(&self) -> bool {
+        self.indexing
     }
 
     /// Re-indexes a single open/edited buffer immediately.
@@ -149,10 +247,56 @@ impl CodeIntel {
         let norm = normalize_path(file);
         let idx = parse_file_index(&norm, content, lang);
         if self.is_in_workspace(&norm) || self.files.contains_key(&norm) {
-            self.files.insert(norm, idx);
+            self.files.insert(norm.clone(), idx);
+            self.live_buffers.insert(norm);
         } else {
             self.external_files.insert(norm, idx);
         }
+    }
+
+    /// Returns the innermost enclosing symbol (function, method, class, struct, enum, trait)
+    /// at 1-based `line_1based` for the editor breadcrumb bar.
+    /// For Python methods inside a class, formats the label as `"ClassName.method_name"`.
+    pub fn enclosing_symbol(
+        &self,
+        file: Option<&Path>,
+        content: &str,
+        line_1based: usize,
+    ) -> Option<(SymbolKind, String)> {
+        if line_1based == 0 || content.is_empty() {
+            return None;
+        }
+        let lang = file
+            .and_then(detect_lang)
+            .unwrap_or(FileLang::Python);
+        let parsed = parse_file_index(
+            file.unwrap_or_else(|| Path::new("<untitled>")),
+            content,
+            lang,
+        );
+
+        let enclosing = parsed
+            .symbols
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s.kind,
+                    SymbolKind::Function
+                        | SymbolKind::Method
+                        | SymbolKind::Class
+                        | SymbolKind::Struct
+                        | SymbolKind::Enum
+                        | SymbolKind::Trait
+                ) && s.line <= line_1based
+                    && line_1based < s.scope_end_line
+            })
+            .max_by_key(|s| (s.line, s.indent))?;
+
+        let label = match &enclosing.parent_class {
+            Some(cls) => format!("{cls}.{}", enclosing.name),
+            None => enclosing.name.clone(),
+        };
+        Some((enclosing.kind, label))
     }
 
     /// Extracts the identifier token under `(line_1based, col_0based_chars)`.
@@ -1259,50 +1403,6 @@ impl CodeIntel {
         self.sys_paths.as_deref().unwrap_or(&[])
     }
 
-    fn walk_and_index(&mut self, dir: &Path) {
-        let Ok(read_dir) = fs::read_dir(dir) else {
-            return;
-        };
-
-        for entry in read_dir.flatten() {
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if ft.is_symlink() {
-                continue;
-            }
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().into_owned();
-
-            if ft.is_dir() {
-                if INDEX_IGNORED_DIRS.contains(&name.as_str()) {
-                    continue;
-                }
-                self.walk_and_index(&path);
-            } else if ft.is_file() {
-                let Some(lang) = detect_lang(&path) else {
-                    continue;
-                };
-                let Ok(meta) = entry.metadata() else {
-                    continue;
-                };
-                if meta.len() > MAX_INDEX_FILE_SIZE {
-                    continue;
-                }
-                let Ok(bytes) = fs::read(&path) else {
-                    continue;
-                };
-                if is_likely_binary(&bytes) {
-                    continue;
-                }
-                let text = String::from_utf8_lossy(&bytes);
-                let norm = normalize_path(&path);
-                let parsed = parse_file_index(&norm, &text, lang);
-                self.files.insert(norm, parsed);
-            }
-        }
-    }
-
     fn is_in_workspace(&self, path: &Path) -> bool {
         self.workspace_root
             .as_ref()
@@ -1335,6 +1435,50 @@ impl CodeIntel {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or(path_str);
         format!("{file_name}:{line}")
+    }
+}
+
+fn walk_and_index_into(dir: &Path, out: &mut HashMap<PathBuf, FileIndex>) {
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return;
+    };
+
+    for entry in read_dir.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+
+        if ft.is_dir() {
+            if INDEX_IGNORED_DIRS.contains(&name.as_str()) {
+                continue;
+            }
+            walk_and_index_into(&path, out);
+        } else if ft.is_file() {
+            let Some(lang) = detect_lang(&path) else {
+                continue;
+            };
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.len() > MAX_INDEX_FILE_SIZE {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            if is_likely_binary(&bytes) {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            let norm = normalize_path(&path);
+            let parsed = parse_file_index(&norm, &text, lang);
+            out.insert(norm, parsed);
+        }
     }
 }
 
@@ -2164,8 +2308,13 @@ fn parse_rust_index(file: &Path, content: &str) -> FileIndex {
         .map(|l| l.trim_end_matches('\r'))
         .collect();
     let total_lines = raw_lines.len();
-    let mut symbols = Vec::new();
+    let mut symbols: Vec<SymbolEntry> = Vec::new();
     let mut doc_buf: Vec<String> = Vec::new();
+    let mut brace_depth: i32 = 0;
+    // Active Rust brace scopes: (depth_before_open, symbol_index, is_impl_or_type)
+    let mut scope_stack: Vec<(i32, usize, Option<String>)> = Vec::new();
+    // Active impl blocks: (depth_before_open, target_type_name)
+    let mut impl_stack: Vec<(i32, String)> = Vec::new();
 
     for (idx, raw) in raw_lines.iter().enumerate() {
         let trimmed = raw.trim();
@@ -2190,6 +2339,15 @@ fn parse_rust_index(file: &Path, content: &str) -> FileIndex {
             Some(d.join("\n"))
         };
 
+        let depth_before = brace_depth;
+        let current_impl = impl_stack.last().map(|(_, name)| name.clone());
+
+        if let Some(impl_target) = parse_rust_impl_target(trimmed) {
+            if raw.contains('{') {
+                impl_stack.push((depth_before, impl_target));
+            }
+        }
+
         let stripped = strip_rust_visibility(trimmed);
         let parsed = if let Some(rest) = stripped
             .strip_prefix("fn ")
@@ -2197,7 +2355,12 @@ fn parse_rust_index(file: &Path, content: &str) -> FileIndex {
             .or_else(|| stripped.strip_prefix("const fn "))
             .or_else(|| stripped.strip_prefix("unsafe fn "))
         {
-            extract_leading_ident(rest).map(|n| (n, SymbolKind::Function, "fn "))
+            let kind = if current_impl.is_some() {
+                SymbolKind::Method
+            } else {
+                SymbolKind::Function
+            };
+            extract_leading_ident(rest).map(|n| (n, kind, "fn "))
         } else if let Some(rest) = stripped.strip_prefix("struct ") {
             extract_leading_ident(rest).map(|n| (n, SymbolKind::Struct, "struct "))
         } else if let Some(rest) = stripped.strip_prefix("enum ") {
@@ -2217,18 +2380,55 @@ fn parse_rust_index(file: &Path, content: &str) -> FileIndex {
                 .trim_end_matches(';')
                 .trim()
                 .to_string();
+            let sym_idx = symbols.len();
+            let parent_class = if kind == SymbolKind::Method {
+                current_impl.clone()
+            } else {
+                None
+            };
             symbols.push(SymbolEntry {
-                name,
+                name: name.clone(),
                 kind,
                 file: file.to_path_buf(),
                 line: line_no,
                 col,
                 signature: sig,
                 docs,
-                parent_class: None,
+                parent_class,
                 indent: line_indent(raw),
                 scope_end_line: total_lines + 1,
             });
+            if matches!(
+                kind,
+                SymbolKind::Function
+                    | SymbolKind::Method
+                    | SymbolKind::Struct
+                    | SymbolKind::Enum
+                    | SymbolKind::Trait
+            ) && !trimmed.ends_with(';')
+            {
+                scope_stack.push((depth_before, sym_idx, Some(name)));
+            }
+        }
+
+        // Update brace depth outside comments & simple string literals.
+        let (opens, closes) = count_rust_braces(raw);
+        brace_depth = (brace_depth + opens - closes).max(0);
+
+        while let Some(&(start_depth, sym_idx, _)) = scope_stack.last() {
+            if brace_depth <= start_depth && closes > 0 {
+                symbols[sym_idx].scope_end_line = line_no + 1;
+                scope_stack.pop();
+            } else {
+                break;
+            }
+        }
+        while let Some(&(start_depth, _)) = impl_stack.last() {
+            if brace_depth <= start_depth && closes > 0 {
+                impl_stack.pop();
+            } else {
+                break;
+            }
         }
     }
 
@@ -2238,6 +2438,76 @@ fn parse_rust_index(file: &Path, content: &str) -> FileIndex {
         imports: Vec::new(),
         module_doc: None,
     }
+}
+
+fn parse_rust_impl_target(trimmed: &str) -> Option<String> {
+    let rest = trimmed.strip_prefix("impl")?.trim_start();
+    // Skip generic params `<...>` after `impl`.
+    let rest = if rest.starts_with('<') {
+        let mut depth = 0usize;
+        let mut end = 0usize;
+        for (i, ch) in rest.char_indices() {
+            match ch {
+                '<' => depth += 1,
+                '>' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        end = i + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        rest[end..].trim_start()
+    } else {
+        rest
+    };
+    // Handle `impl Trait for Type`.
+    let target_part = if let Some((_, after_for)) = rest.split_once(" for ") {
+        after_for.trim_start()
+    } else {
+        rest
+    };
+    extract_leading_ident(target_part)
+}
+
+fn count_rust_braces(line: &str) -> (i32, i32) {
+    let chars: Vec<char> = line.chars().collect();
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut opens = 0i32;
+    let mut closes = 0i32;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            break;
+        }
+        if ch == '"' {
+            in_double = true;
+        } else if ch == '{' {
+            opens += 1;
+        } else if ch == '}' {
+            closes += 1;
+        }
+        i += 1;
+    }
+    (opens, closes)
 }
 
 fn strip_rust_visibility(s: &str) -> &str {
@@ -2970,5 +3240,99 @@ class Worker:
             .any(|i| i.label == "print" && i.kind == SymbolKind::Builtin));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_background_indexing_and_live_buffer_preservation() {
+        let dir = make_temp_dir("bg_index");
+        let helper = dir.join("helper.py");
+        let main_file = dir.join("main.py");
+        fs::write(&helper, "def bg_func():\n    return 123\n").unwrap();
+        fs::write(&main_file, "from helper import bg_func\nbg_func()\n").unwrap();
+
+        let mut intel = CodeIntel::new();
+        intel.start_background_index(dir.clone());
+        assert!(intel.is_indexing());
+
+        // Simulate a fresher live buffer edit while background indexing runs.
+        let edited_main = "def unsaved_live_fn():\n    pass\n";
+        intel.update_buffer(&main_file, edited_main);
+
+        let mut merged = false;
+        for _ in 0..100 {
+            if intel.poll_background_index() {
+                merged = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(merged, "background index should finish and merge");
+        assert!(!intel.is_indexing());
+
+        // Workspace symbol from disk (`bg_func`) is indexed.
+        let def_bg = intel
+            .resolve_definition(Some(&main_file), "from helper import bg_func\nbg_func()\n", 2, 2)
+            .expect("resolve background-indexed symbol");
+        assert_eq!(def_bg.file, normalize_path(&helper));
+        assert_eq!(def_bg.line, 1);
+
+        // Live buffer edit (`unsaved_live_fn`) was preserved over the older disk copy.
+        let other = dir.join("caller.py");
+        let def_live = intel
+            .resolve_definition(Some(&other), "unsaved_live_fn()\n", 1, 2)
+            .expect("preserve live buffer edit");
+        assert_eq!(def_live.file, normalize_path(&main_file));
+        assert_eq!(def_live.symbol_name, "unsaved_live_fn");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_enclosing_symbol_python_and_rust() {
+        let intel = CodeIntel::new();
+        let py_code = r#"def top_fn(n: int) -> int:
+    return n * 2
+
+class TaskItem:
+    def compute(self, x: int) -> int:
+        total = x + 1
+        return total
+
+outside = 1
+"#;
+        let py_path = Path::new("demo.py");
+        assert_eq!(
+            intel.enclosing_symbol(Some(py_path), py_code, 2),
+            Some((SymbolKind::Function, "top_fn".to_string()))
+        );
+        assert_eq!(
+            intel.enclosing_symbol(Some(py_path), py_code, 6),
+            Some((SymbolKind::Method, "TaskItem.compute".to_string()))
+        );
+        assert_eq!(
+            intel.enclosing_symbol(Some(py_path), py_code, 4),
+            Some((SymbolKind::Class, "TaskItem".to_string()))
+        );
+        assert_eq!(intel.enclosing_symbol(Some(py_path), py_code, 9), None);
+
+        let rs_code = r#"struct Engine {
+    speed: u32,
+}
+
+impl Engine {
+    pub fn run(&self) {
+        let x = self.speed;
+    }
+}
+"#;
+        let rs_path = Path::new("engine.rs");
+        assert_eq!(
+            intel.enclosing_symbol(Some(rs_path), rs_code, 2),
+            Some((SymbolKind::Struct, "Engine".to_string()))
+        );
+        assert_eq!(
+            intel.enclosing_symbol(Some(rs_path), rs_code, 7),
+            Some((SymbolKind::Method, "Engine.run".to_string()))
+        );
     }
 }

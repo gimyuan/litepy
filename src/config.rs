@@ -27,6 +27,18 @@ fn default_tab_size() -> usize {
     AppSettings::default().tab_size
 }
 
+fn default_window_width() -> f32 {
+    1360.0
+}
+
+fn default_window_height() -> f32 {
+    860.0
+}
+
+fn default_sidebar_width() -> f32 {
+    255.0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PersistedConfig {
@@ -54,6 +66,16 @@ pub struct PersistedConfig {
     pub last_open_tabs: Vec<PathBuf>,
     #[serde(default)]
     pub last_active_tab: Option<PathBuf>,
+    #[serde(default)]
+    pub word_wrap: bool,
+    #[serde(default = "default_window_width")]
+    pub window_width: f32,
+    #[serde(default = "default_window_height")]
+    pub window_height: f32,
+    #[serde(default = "default_sidebar_width")]
+    pub sidebar_width: f32,
+    #[serde(default = "default_true")]
+    pub bottom_panel_visible: bool,
 }
 
 impl Default for PersistedConfig {
@@ -73,6 +95,11 @@ impl Default for PersistedConfig {
             load_dotenv: app.load_dotenv,
             last_open_tabs: Vec::new(),
             last_active_tab: None,
+            word_wrap: false,
+            window_width: default_window_width(),
+            window_height: default_window_height(),
+            sidebar_width: default_sidebar_width(),
+            bottom_panel_visible: true,
         }
     }
 }
@@ -186,6 +213,11 @@ mod tests {
                 PathBuf::from(r"F:\学习\编辑器\测试项目\utils\中文.py"),
             ],
             last_active_tab: Some(PathBuf::from(r"F:\学习\编辑器\测试项目\utils\中文.py")),
+            word_wrap: true,
+            window_width: 1440.0,
+            window_height: 920.0,
+            sidebar_width: 280.0,
+            bottom_panel_visible: false,
         };
 
         save_config_to(&cfg_file, &original).expect("save_config_to should succeed");
@@ -247,6 +279,11 @@ mod tests {
         assert!(loaded.load_dotenv);
         assert!(loaded.last_open_tabs.is_empty());
         assert_eq!(loaded.last_active_tab, None);
+        assert!(!loaded.word_wrap);
+        assert_eq!(loaded.window_width, 1360.0);
+        assert_eq!(loaded.window_height, 860.0);
+        assert_eq!(loaded.sidebar_width, 255.0);
+        assert!(loaded.bottom_panel_visible);
 
         let _ = fs::remove_dir_all(&dir);
     }

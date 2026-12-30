@@ -3,7 +3,7 @@ use eframe::egui::{
 };
 use std::path::Path;
 
-use crate::types::{DebugState, GitRepoSnapshot};
+use crate::types::{DebugState, GitRepoSnapshot, LineEnding};
 use crate::ui::icons::{self, Icon, MascotMood};
 use crate::ui::theme::{self, ThemePalette};
 
@@ -12,6 +12,8 @@ pub enum StatusBarAction {
     OpenGitSidebar,
     ToggleDebugPanel,
     OpenSettings,
+    ToggleWordWrap,
+    ToggleLineEnding,
 }
 
 pub struct StatusBarInfo<'a> {
@@ -22,6 +24,8 @@ pub struct StatusBarInfo<'a> {
     pub cursor_line: usize,
     pub cursor_col: usize,
     pub active_file_encoding: &'a str,
+    pub line_ending: Option<LineEnding>,
+    pub word_wrap: bool,
     pub python_path: &'a str,
     pub memory_mb: f64,
     pub status_message: Option<&'a str>,
@@ -270,7 +274,83 @@ pub fn show(
                 action = Some(StatusBarAction::OpenSettings);
             }
 
-            // 3. Encoding (`UTF-8`) in unified 22px slot
+            // 3. Word Wrap toggle pill (`换行`, Alt+Z)
+            let (wrap_fg, wrap_bg) = if info.word_wrap {
+                (pal.accent, pal.accent_soft)
+            } else {
+                (pal.text_muted, pal.bg_surface.gamma_multiply(0.85))
+            };
+            let wrap_g = ui.fonts(|f| f.layout_no_wrap("换行".to_string(), font.clone(), wrap_fg));
+            let (wrap_r, wrap_resp) = ui.allocate_exact_size(
+                Vec2::new((wrap_g.size().x + 16.0).ceil(), chip_h),
+                Sense::click(),
+            );
+            ui.painter().rect_filled(
+                wrap_r,
+                chip_r,
+                if wrap_resp.hovered() {
+                    pal.bg_hover
+                } else {
+                    wrap_bg
+                },
+            );
+            if info.word_wrap {
+                ui.painter().rect_stroke(
+                    wrap_r,
+                    chip_r,
+                    Stroke::new(1.0_f32, pal.accent.gamma_multiply(0.45)),
+                );
+            }
+            theme::paint_galley_centered(ui.painter(), wrap_r.center(), wrap_g, wrap_fg);
+            if wrap_resp
+                .on_hover_text(if info.word_wrap {
+                    "自动换行已开启 · 点击关闭 (Alt+Z)"
+                } else {
+                    "自动换行已关闭 · 点击开启 (Alt+Z)"
+                })
+                .clicked()
+            {
+                action = Some(StatusBarAction::ToggleWordWrap);
+            }
+
+            // 4. Clickable Line Ending chip (`LF` / `CRLF`) when a document is active
+            if let Some(le) = info.line_ending {
+                let le_g_measure = ui.fonts(|f| {
+                    f.layout_no_wrap(le.label().to_string(), font.clone(), pal.text_secondary)
+                });
+                let (le_r, le_resp) = ui.allocate_exact_size(
+                    Vec2::new((le_g_measure.size().x + 16.0).ceil(), chip_h),
+                    Sense::click(),
+                );
+                let le_fg = if le_resp.hovered() {
+                    pal.accent
+                } else {
+                    pal.text_secondary
+                };
+                ui.painter().rect_filled(
+                    le_r,
+                    chip_r,
+                    if le_resp.hovered() {
+                        pal.bg_hover
+                    } else {
+                        pal.bg_surface.gamma_multiply(0.85)
+                    },
+                );
+                let le_g = if le_resp.hovered() {
+                    ui.fonts(|f| f.layout_no_wrap(le.label().to_string(), font.clone(), le_fg))
+                } else {
+                    le_g_measure
+                };
+                theme::paint_galley_centered(ui.painter(), le_r.center(), le_g, le_fg);
+                if le_resp
+                    .on_hover_text(format!("当前行尾序列: {} · 点击切换 LF / CRLF", le.label()))
+                    .clicked()
+                {
+                    action = Some(StatusBarAction::ToggleLineEnding);
+                }
+            }
+
+            // 5. Encoding (`UTF-8`) in unified 22px slot
             let enc_g = ui.fonts(|f| {
                 f.layout_no_wrap(
                     info.active_file_encoding.to_string(),
@@ -282,10 +362,10 @@ pub fn show(
                 ui.allocate_exact_size(Vec2::new(enc_g.size().x.ceil(), chip_h), Sense::hover());
             theme::paint_galley_centered(ui.painter(), enc_r.center(), enc_g, pal.text_secondary);
 
-            // 4. Crisp painted center dot separator (guaranteed dead-center!)
+            // 6. Crisp painted center dot separator (guaranteed dead-center!)
             paint_center_dot(ui, chip_h, pal.text_muted);
 
-            // 5. Cursor position (`Ln X, Col Y`) in unified 22px slot & same font
+            // 7. Cursor position (`Ln X, Col Y`) in unified 22px slot & same font
             let pos_text = format!("Ln {}, Col {}", info.cursor_line, info.cursor_col);
             let pos_g = ui.fonts(|f| f.layout_no_wrap(pos_text, font.clone(), pal.text_secondary));
             let (pos_r, _) =

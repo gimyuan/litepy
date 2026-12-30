@@ -46,13 +46,26 @@ struct AutocompletePopup {
     anchor: Pos2,
 }
 
+#[derive(Debug, Clone)]
+struct WrappedLineCache {
+    tab_idx: usize,
+    content_len: usize,
+    wrap_width_px: i32,
+    font_size_bits: u32,
+    line_ys: Vec<f32>,
+    total_galley_h: f32,
+}
+
 #[derive(Default)]
 pub struct CodeViewState {
     pub find_open: bool,
+    pub replace_open: bool,
     pub find_query: String,
+    pub replace_query: String,
     pub find_case_sensitive: bool,
     pub find_match_idx: usize,
     pub focus_find_next_frame: bool,
+    pub focus_replace_next_frame: bool,
     pub active_diff: Option<DiffView>,
     pub pending_scroll_to_line: Option<usize>,
     pub pending_cursor_char_idx: Option<usize>,
@@ -62,6 +75,7 @@ pub struct CodeViewState {
     last_hover_card_rect: Option<Rect>,
     autocomplete: Option<AutocompletePopup>,
     last_autocomplete_rect: Option<Rect>,
+    wrapped_line_ys_cache: Option<WrappedLineCache>,
 }
 
 #[derive(Debug, Clone)]
@@ -77,6 +91,9 @@ pub enum CodeViewAction {
     EditBreakpointCondition { file: PathBuf, line: usize, pos: Pos2 },
     JumpToDefinition(DefinitionLocation),
     BufferEdited { file: Option<PathBuf>, tab_idx: usize },
+    ReloadExternalTab(usize),
+    KeepLocalExternalTab(usize),
+    ShowToast(String),
     SaveActive,
     OpenFolder,
     NewFile,
@@ -88,20 +105,38 @@ pub fn show(
     editor: &mut EditorState,
     highlighter: &SyntaxHighlighter,
     intel: &mut CodeIntel,
+    workspace_root: Option<&Path>,
     debug_state: &DebugState,
     font_size: f32,
     tab_size: usize,
+    word_wrap: bool,
     modals_blocking_hover: bool,
     state: &mut CodeViewState,
     pal: &ThemePalette,
 ) -> Vec<CodeViewAction> {
     let mut actions = Vec::new();
 
-    let ctrl_f =
-        !modals_blocking_hover && ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::F));
+    let (ctrl_f, ctrl_h) = if !modals_blocking_hover {
+        ui.input(|i| {
+            (
+                i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::F),
+                i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::H),
+            )
+        })
+    } else {
+        (false, false)
+    };
     if ctrl_f && state.active_diff.is_none() && editor.active_doc().is_some() {
         state.find_open = true;
         state.focus_find_next_frame = true;
+    } else if ctrl_h && state.active_diff.is_none() && editor.active_doc().is_some() {
+        state.find_open = true;
+        state.replace_open = true;
+        if state.find_query.is_empty() {
+            state.focus_find_next_frame = true;
+        } else {
+            state.focus_replace_next_frame = true;
+        }
     }
     if !modals_blocking_hover {
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -151,8 +186,16 @@ pub fn show(
         return actions;
     }
 
+    // Slim 24px Breadcrumb Bar (relative path segments + enclosing symbol)
+    show_breadcrumb_bar(ui, &editor.tabs[active_idx], workspace_root, intel, pal);
+
+    // Inline warning banner if dirty file was modified externally on disk
+    if editor.tabs[active_idx].external_change_detected {
+        show_external_change_banner(ui, active_idx, pal, &mut actions);
+    }
+
     if state.find_open {
-        show_find_bar(ui, editor, active_idx, state, pal);
+        show_find_bar(ui, editor, active_idx, state, pal, &mut actions);
     }
 
     let current_file = editor.tabs[active_idx].path.clone();
@@ -438,9 +481,67 @@ pub fn show(
     let font_id = FontId::monospace(font_size);
     let row_height = ui.fonts(|f| f.row_height(&font_id));
     let top_margin = 6.0_f32;
-    let total_height = (line_count.max(32) as f32) * row_height + top_margin * 2.0 + 48.0;
     let digits = line_count.to_string().len().max(3);
     let gutter_width = 28.0 + (digits as f32) * (font_size * 0.64);
+    let avail_editor_w = (ui.available_width() - gutter_width).max(200.0);
+    let wrap_text_width = (avail_editor_w - 22.0).max(160.0);
+    let wrap_width_px = wrap_text_width.round() as i32;
+
+    let cached_line_ys: Option<Vec<f32>> = if word_wrap {
+        state.wrapped_line_ys_cache.as_ref().and_then(|c| {
+            if c.tab_idx == active_idx
+                && c.content_len == doc.content.len()
+                && c.wrap_width_px == wrap_width_px
+                && c.font_size_bits == font_size.to_bits()
+                && !c.line_ys.is_empty()
+            {
+                Some(c.line_ys.clone())
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+
+    let total_height = if let Some(c) = state
+        .wrapped_line_ys_cache
+        .as_ref()
+        .filter(|_| word_wrap && cached_line_ys.is_some())
+    {
+        c.total_galley_h.max((line_count.max(32) as f32) * row_height) + top_margin * 2.0 + 48.0
+    } else {
+        (line_count.max(32) as f32) * row_height + top_margin * 2.0 + 48.0
+    };
+
+    let line_y_offset = |idx0: usize| -> f32 {
+        if let Some(ys) = &cached_line_ys {
+            ys.get(idx0)
+                .copied()
+                .unwrap_or((idx0 as f32) * row_height)
+        } else {
+            (idx0 as f32) * row_height
+        }
+    };
+    let line_height_for = |idx0: usize| -> f32 {
+        if let Some(ys) = &cached_line_ys {
+            if let (Some(&y0), Some(&y1)) = (ys.get(idx0), ys.get(idx0 + 1)) {
+                (y1 - y0).max(row_height)
+            } else {
+                row_height
+            }
+        } else {
+            row_height
+        }
+    };
+    let rel_y_to_line = |rel_y: f32| -> usize {
+        if let Some(ys) = &cached_line_ys {
+            let idx = ys.partition_point(|&ly| ly <= rel_y).saturating_sub(1);
+            (idx + 1).clamp(1, line_count)
+        } else {
+            ((rel_y / row_height).floor() as usize + 1).clamp(1, line_count)
+        }
+    };
 
     let mut hover_to_render: Option<(HoverInfo, Pos2)> = None;
 
@@ -469,26 +570,31 @@ pub fn show(
 
                         let hover_line = gutter_resp.hover_pos().map(|pos| {
                             let rel_y = (pos.y - (gutter_rect.top() + top_margin)).max(0.0);
-                            ((rel_y / row_height).floor() as usize + 1).clamp(1, line_count)
+                            rel_y_to_line(rel_y)
                         });
 
                         let clip = ui.clip_rect();
-                        let first_visible = (((clip.top() - (gutter_rect.top() + top_margin))
-                            / row_height)
-                            .floor() as isize)
-                            .max(0) as usize;
-                        let last_visible = (((clip.bottom() - (gutter_rect.top() + top_margin))
-                            / row_height)
-                            .ceil() as isize)
-                            .max(0) as usize;
-                        let end_line = (last_visible + 1).min(line_count);
+                        let rel_clip_top = (clip.top() - (gutter_rect.top() + top_margin)).max(0.0);
+                        let rel_clip_bottom =
+                            (clip.bottom() - (gutter_rect.top() + top_margin)).max(0.0);
+                        let first_visible = if let Some(ys) = &cached_line_ys {
+                            ys.partition_point(|&ly| ly < rel_clip_top).saturating_sub(1)
+                        } else {
+                            ((rel_clip_top / row_height).floor() as usize).min(line_count)
+                        };
+                        let end_line = if let Some(ys) = &cached_line_ys {
+                            (ys.partition_point(|&ly| ly <= rel_clip_bottom) + 1).min(line_count)
+                        } else {
+                            ((rel_clip_bottom / row_height).ceil() as usize + 1).min(line_count)
+                        };
 
                         for idx0 in first_visible..end_line {
                             let line_num = idx0 + 1;
-                            let y = gutter_rect.top() + top_margin + (idx0 as f32) * row_height;
+                            let y = gutter_rect.top() + top_margin + line_y_offset(idx0);
+                            let lh = line_height_for(idx0);
                             let line_rect = Rect::from_min_size(
                                 Pos2::new(gutter_rect.left(), y),
-                                Vec2::new(gutter_width - 1.0, row_height),
+                                Vec2::new(gutter_width - 1.0, lh),
                             );
 
                             if paused_line == Some(line_num) {
@@ -552,8 +658,7 @@ pub fn show(
                         if gutter_resp.secondary_clicked() {
                             if let Some(pos) = gutter_resp.interact_pointer_pos() {
                                 let rel_y = (pos.y - (gutter_rect.top() + top_margin)).max(0.0);
-                                let clicked_line =
-                                    ((rel_y / row_height).floor() as usize + 1).clamp(1, line_count);
+                                let clicked_line = rel_y_to_line(rel_y);
                                 if let Some(file) = &current_file {
                                     actions.push(CodeViewAction::EditBreakpointCondition {
                                         file: file.clone(),
@@ -565,8 +670,7 @@ pub fn show(
                         } else if gutter_resp.clicked() {
                             if let Some(pos) = gutter_resp.interact_pointer_pos() {
                                 let rel_y = (pos.y - (gutter_rect.top() + top_margin)).max(0.0);
-                                let clicked_line =
-                                    ((rel_y / row_height).floor() as usize + 1).clamp(1, line_count);
+                                let clicked_line = rel_y_to_line(rel_y);
                                 if let Some(file) = &current_file {
                                     actions.push(CodeViewAction::ToggleBreakpoint {
                                         file: file.clone(),
@@ -579,7 +683,7 @@ pub fn show(
                         if let Some(target_line) = state.pending_scroll_to_line.take() {
                             let target_idx0 = target_line.saturating_sub(1);
                             let target_y =
-                                gutter_rect.top() + top_margin + (target_idx0 as f32) * row_height;
+                                gutter_rect.top() + top_margin + line_y_offset(target_idx0);
                             let target_rect = Rect::from_min_size(
                                 Pos2::new(gutter_rect.left(), target_y),
                                 Vec2::new(gutter_width, row_height * 3.0),
@@ -589,27 +693,40 @@ pub fn show(
 
                         ScrollArea::horizontal()
                             .id_salt(("code_scroll_h", active_idx))
+                            .enable_scrolling(!word_wrap)
+                            .scroll_bar_visibility(if word_wrap {
+                                egui::scroll_area::ScrollBarVisibility::AlwaysHidden
+                            } else {
+                                egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
+                            })
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                let min_width = ui.available_width().max(400.0);
+                                let min_width = if word_wrap {
+                                    wrap_text_width
+                                } else {
+                                    ui.available_width().max(400.0)
+                                };
 
                                 let canvas_origin = ui.cursor().min;
+                                let band_w = if word_wrap {
+                                    avail_editor_w
+                                } else {
+                                    min_width.max(2400.0)
+                                };
                                 if let Some(pl) = paused_line {
-                                    let y = canvas_origin.y
-                                        + top_margin
-                                        + (pl.saturating_sub(1) as f32) * row_height;
+                                    let idx0 = pl.saturating_sub(1);
+                                    let y = canvas_origin.y + top_margin + line_y_offset(idx0);
                                     let band = Rect::from_min_size(
                                         Pos2::new(canvas_origin.x, y),
-                                        Vec2::new(min_width.max(2400.0), row_height),
+                                        Vec2::new(band_w, line_height_for(idx0)),
                                     );
                                     ui.painter().rect_filled(band, Rounding::ZERO, pal.debug_line_bg);
                                 } else {
-                                    let y = canvas_origin.y
-                                        + top_margin
-                                        + (doc.cursor_line.saturating_sub(1) as f32) * row_height;
+                                    let idx0 = doc.cursor_line.saturating_sub(1);
+                                    let y = canvas_origin.y + top_margin + line_y_offset(idx0);
                                     let band = Rect::from_min_size(
                                         Pos2::new(canvas_origin.x, y),
-                                        Vec2::new(min_width.max(2400.0), row_height),
+                                        Vec2::new(band_w, line_height_for(idx0)),
                                     );
                                     ui.painter().rect_filled(
                                         band,
@@ -619,13 +736,16 @@ pub fn show(
                                 }
 
                                 let mut layouter =
-                                    |ui: &egui::Ui, string: &str, _wrap_width: f32| {
-                                        let layout_job = highlighter.highlight_to_layout_job(
+                                    |ui: &egui::Ui, string: &str, wrap_width: f32| {
+                                        let mut layout_job = highlighter.highlight_to_layout_job(
                                             string,
                                             &ext,
                                             font_size,
                                             paused_line,
                                         );
+                                        if word_wrap {
+                                            layout_job.wrap.max_width = wrap_width.max(120.0);
+                                        }
                                         ui.fonts(|f| f.layout_job(layout_job))
                                     };
 
@@ -640,6 +760,50 @@ pub fn show(
                                     .desired_rows(line_count.max(32))
                                     .layouter(&mut layouter)
                                     .show(ui);
+
+                                if word_wrap {
+                                    let mut line_ys = Vec::with_capacity(line_count);
+                                    if output.galley.rows.is_empty() {
+                                        line_ys.push(0.0);
+                                    } else {
+                                        line_ys.push(output.galley.rows[0].rect.top());
+                                        for (ri, row) in output.galley.rows.iter().enumerate() {
+                                            if row.ends_with_newline {
+                                                if let Some(next_row) =
+                                                    output.galley.rows.get(ri + 1)
+                                                {
+                                                    line_ys.push(next_row.rect.top());
+                                                } else {
+                                                    line_ys.push(row.rect.bottom());
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let new_cache = WrappedLineCache {
+                                        tab_idx: active_idx,
+                                        content_len: doc.content.len(),
+                                        wrap_width_px,
+                                        font_size_bits: font_size.to_bits(),
+                                        line_ys,
+                                        total_galley_h: output.galley.size().y,
+                                    };
+                                    let needs_repaint =
+                                        state.wrapped_line_ys_cache.as_ref().is_none_or(|old| {
+                                            old.tab_idx != new_cache.tab_idx
+                                                || old.content_len != new_cache.content_len
+                                                || old.wrap_width_px != new_cache.wrap_width_px
+                                                || old.font_size_bits != new_cache.font_size_bits
+                                                || (old.total_galley_h - new_cache.total_galley_h)
+                                                    .abs()
+                                                    > 1.0
+                                        });
+                                    state.wrapped_line_ys_cache = Some(new_cache);
+                                    if needs_repaint {
+                                        ui.ctx().request_repaint();
+                                    }
+                                } else {
+                                    state.wrapped_line_ys_cache = None;
+                                }
 
                                 if output.response.changed() {
                                     state.hover_cache = None;
@@ -672,7 +836,7 @@ pub fn show(
                                             let spaces = " ".repeat(tab_size);
                                             doc.content = doc.content.replace('\t', &spaces);
                                         }
-                                        doc.push_undo(prev);
+                                        doc.push_undo_coalesced(prev);
                                     } else {
                                         doc.is_dirty = true;
                                     }
@@ -773,7 +937,40 @@ pub fn show(
                                 }
 
                                 if let Some(cr) = output.cursor_range {
-                                    doc.update_cursor_from_char_index(cr.primary.ccursor.index);
+                                    let c_idx = cr.primary.ccursor.index;
+                                    doc.update_cursor_from_char_index(c_idx);
+                                    if let Some((b1, b2)) =
+                                        DocumentTab::find_matching_bracket(&doc.content, c_idx)
+                                    {
+                                        let fill = pal
+                                            .accent
+                                            .gamma_multiply(if pal.is_dark { 0.28 } else { 0.22 });
+                                        let stroke =
+                                            Stroke::new(1.0_f32, pal.accent.gamma_multiply(0.65));
+                                        for bi in [b1, b2] {
+                                            let r0 = output
+                                                .galley
+                                                .pos_from_ccursor(egui::text::CCursor::new(bi));
+                                            let r1 = output
+                                                .galley
+                                                .pos_from_ccursor(egui::text::CCursor::new(bi + 1));
+                                            let char_w = if (r1.min.y - r0.min.y).abs() < 1.0
+                                                && r1.min.x > r0.min.x
+                                            {
+                                                r1.min.x - r0.min.x
+                                            } else {
+                                                font_size * 0.62
+                                            };
+                                            let br = Rect::from_min_size(
+                                                output.galley_pos + r0.min.to_vec2(),
+                                                Vec2::new(char_w, r0.height().max(row_height)),
+                                            )
+                                            .expand2(Vec2::new(1.0, 0.0));
+                                            ui.painter().rect_filled(br, Rounding::same(3.0), fill);
+                                            ui.painter()
+                                                .rect_stroke(br, Rounding::same(3.0), stroke);
+                                        }
+                                    }
                                 }
 
                                 // Ctrl+Click Go-to-Definition & Hover Tooltip resolution
@@ -1516,12 +1713,16 @@ fn show_tab_bar(
                         }
 
                         if let Some(diff) = &state.active_diff {
-                            let file_name = Path::new(&diff.path)
-                                .file_name()
-                                .and_then(|s| s.to_str())
-                                .unwrap_or(&diff.path);
-                            let tag = if diff.staged { "已暂存" } else { "差异" };
-                            let label = format!("{} ({})", file_name, tag);
+                            let label = if let Some(hash) = diff.path.strip_prefix("commit:") {
+                                format!("提交 {}", hash)
+                            } else {
+                                let file_name = Path::new(&diff.path)
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or(&diff.path);
+                                let tag = if diff.staged { "已暂存" } else { "差异" };
+                                format!("{} ({})", file_name, tag)
+                            };
                             let galley = ui.fonts(|f| {
                                 f.layout_no_wrap(label, FontId::proportional(12.5), pal.secondary)
                             });
@@ -1721,12 +1922,234 @@ fn paint_context_menu_item(
     enabled && resp.clicked()
 }
 
+fn show_breadcrumb_bar(
+    ui: &mut egui::Ui,
+    doc: &DocumentTab,
+    workspace_root: Option<&Path>,
+    intel: &CodeIntel,
+    pal: &ThemePalette,
+) {
+    let mut folder_segments: Vec<String> = Vec::new();
+    let file_name = if let Some(path) = &doc.path {
+        let norm_path = normalize_path(path);
+        let stripped = workspace_root
+            .map(normalize_path)
+            .and_then(|root| norm_path.strip_prefix(&root).ok().map(Path::to_path_buf));
+        let display_path = stripped.as_deref().unwrap_or(norm_path.as_path());
+        if let Some(parent) = display_path.parent() {
+            for comp in parent.components() {
+                if let std::path::Component::Normal(os) = comp {
+                    let s = os.to_string_lossy();
+                    if !s.is_empty() {
+                        folder_segments.push(s.into_owned());
+                    }
+                }
+            }
+        }
+        if stripped.is_none() && folder_segments.len() > 2 {
+            folder_segments = folder_segments[folder_segments.len() - 2..].to_vec();
+        }
+        display_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&doc.title)
+            .to_string()
+    } else {
+        doc.title.clone()
+    };
+
+    let enclosing = intel.enclosing_symbol(doc.path.as_deref(), &doc.content, doc.cursor_line);
+
+    egui::Frame::none()
+        .fill(pal.bg_editor)
+        .inner_margin(Margin::symmetric(12.0, 0.0))
+        .show(ui, |ui| {
+            let (bar_r, _) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
+            ui.painter().line_segment(
+                [bar_r.left_bottom(), bar_r.right_bottom()],
+                Stroke::new(1.0_f32, pal.border.gamma_multiply(0.65)),
+            );
+
+            let painter = ui.painter().with_clip_rect(bar_r);
+            let cy = bar_r.center().y;
+            let mut x = bar_r.left();
+            let sep_color = pal.text_muted.gamma_multiply(0.75);
+
+            for seg in &folder_segments {
+                let g = ui.fonts(|f| {
+                    f.layout_no_wrap(seg.clone(), FontId::proportional(11.0), pal.text_muted)
+                });
+                let gw = g.size().x;
+                theme::paint_galley_left_centered(&painter, x, cy, g, pal.text_muted);
+                x += gw + 5.0;
+
+                let sg = ui.fonts(|f| {
+                    f.layout_no_wrap("›".to_string(), FontId::proportional(11.5), sep_color)
+                });
+                let sw = sg.size().x;
+                theme::paint_galley_left_centered(&painter, x, cy, sg, sep_color);
+                x += sw + 5.0;
+            }
+
+            let icon_r = Rect::from_center_size(Pos2::new(x + 6.0, cy), Vec2::splat(12.0));
+            icons::paint_colored_file_icon(&painter, icon_r, &file_name, pal);
+            x += 16.0;
+
+            let fn_g = ui.fonts(|f| {
+                f.layout_no_wrap(file_name.clone(), FontId::proportional(11.5), pal.text_primary)
+            });
+            let fn_w = fn_g.size().x;
+            theme::paint_galley_left_centered(&painter, x, cy, fn_g, pal.text_primary);
+            x += fn_w + 6.0;
+
+            if let Some((kind, sym_name)) = enclosing {
+                let sg = ui.fonts(|f| {
+                    f.layout_no_wrap("›".to_string(), FontId::proportional(11.5), sep_color)
+                });
+                let sw = sg.size().x;
+                theme::paint_galley_left_centered(&painter, x, cy, sg, sep_color);
+                x += sw + 6.0;
+
+                let (k_fg, k_bg) = symbol_kind_colors(kind, pal);
+                let badge_g = ui.fonts(|f| {
+                    f.layout_no_wrap(kind.badge().to_string(), FontId::monospace(9.5), k_fg)
+                });
+                let bw = (badge_g.size().x + 8.0).ceil();
+                let br = Rect::from_center_size(Pos2::new(x + bw * 0.5, cy), Vec2::new(bw, 16.0));
+                painter.rect_filled(br, Rounding::same(5.0), k_bg);
+                theme::paint_galley_centered(&painter, br.center(), badge_g, k_fg);
+                x = br.right() + 5.0;
+
+                let sym_g = ui.fonts(|f| {
+                    f.layout_no_wrap(sym_name, FontId::monospace(11.0), k_fg)
+                });
+                theme::paint_galley_left_centered(&painter, x, cy, sym_g, k_fg);
+            }
+        });
+}
+
+fn show_external_change_banner(
+    ui: &mut egui::Ui,
+    active_idx: usize,
+    pal: &ThemePalette,
+    actions: &mut Vec<CodeViewAction>,
+) {
+    egui::Frame::none()
+        .fill(pal.bg_editor)
+        .inner_margin(Margin::symmetric(12.0, 5.0))
+        .show(ui, |ui| {
+            egui::Frame::none()
+                .fill(pal.folder_soft)
+                .stroke(Stroke::new(1.2_f32, pal.warning.gamma_multiply(0.55)))
+                .rounding(Rounding::same(10.0))
+                .inner_margin(Margin::symmetric(10.0, 5.0))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let (dot_r, _) =
+                            ui.allocate_exact_size(Vec2::new(8.0, 22.0), Sense::hover());
+                        ui.painter()
+                            .circle_filled(dot_r.center(), 4.0, pal.warning);
+
+                        let msg_g = ui.fonts(|f| {
+                            f.layout_no_wrap(
+                                "此文件已在外部被修改，请选择同步方式：".to_string(),
+                                FontId::proportional(11.5),
+                                pal.text_primary,
+                            )
+                        });
+                        let (mr, _) = ui.allocate_exact_size(
+                            Vec2::new(msg_g.size().x.ceil(), 22.0),
+                            Sense::hover(),
+                        );
+                        theme::paint_galley_left_centered(
+                            ui.painter(),
+                            mr.left(),
+                            mr.center().y,
+                            msg_g,
+                            pal.text_primary,
+                        );
+
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+
+                            // Keep local pill
+                            let (kr, k_resp) =
+                                ui.allocate_exact_size(Vec2::new(66.0, 22.0), Sense::click());
+                            ui.painter().rect_filled(
+                                kr,
+                                Rounding::same(7.0),
+                                if k_resp.hovered() {
+                                    pal.bg_hover
+                                } else {
+                                    pal.bg_surface
+                                },
+                            );
+                            ui.painter().rect_stroke(
+                                kr,
+                                Rounding::same(7.0),
+                                Stroke::new(1.0_f32, pal.border_strong),
+                            );
+                            let kg = ui.fonts(|f| {
+                                f.layout_no_wrap(
+                                    "保留本地".to_string(),
+                                    FontId::proportional(11.0),
+                                    pal.text_secondary,
+                                )
+                            });
+                            theme::paint_galley_centered(
+                                ui.painter(),
+                                kr.center(),
+                                kg,
+                                pal.text_secondary,
+                            );
+                            if k_resp.clicked() {
+                                actions.push(CodeViewAction::KeepLocalExternalTab(active_idx));
+                            }
+
+                            // Reload (discard local) pill
+                            let (rr, r_resp) =
+                                ui.allocate_exact_size(Vec2::new(124.0, 22.0), Sense::click());
+                            ui.painter().rect_filled(
+                                rr,
+                                Rounding::same(7.0),
+                                if r_resp.hovered() {
+                                    pal.warning.gamma_multiply(0.9)
+                                } else {
+                                    pal.warning
+                                },
+                            );
+                            let rg = ui.fonts(|f| {
+                                f.layout_no_wrap(
+                                    "重新加载 (放弃本地)".to_string(),
+                                    FontId::proportional(11.0),
+                                    Color32::WHITE,
+                                )
+                            });
+                            theme::paint_galley_centered(
+                                ui.painter(),
+                                rr.center(),
+                                rg,
+                                Color32::WHITE,
+                            );
+                            if r_resp.clicked() {
+                                actions.push(CodeViewAction::ReloadExternalTab(active_idx));
+                            }
+                        });
+                    });
+                });
+        });
+}
+
 fn show_find_bar(
     ui: &mut egui::Ui,
     editor: &mut EditorState,
     active_idx: usize,
     state: &mut CodeViewState,
     pal: &ThemePalette,
+    actions: &mut Vec<CodeViewAction>,
 ) {
     let matches =
         editor.tabs[active_idx].find_matches(&state.find_query, state.find_case_sensitive);
@@ -1750,8 +2173,36 @@ fn show_find_bar(
                 })
                 .inner_margin(Margin::symmetric(10.0, 6.0))
                 .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+
+                    // Row 1: Find bar + chevron toggle for Replace
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
+
+                        if icons::icon_button(
+                            ui,
+                            Vec2::splat(22.0),
+                            if state.replace_open {
+                                Icon::ChevronDown
+                            } else {
+                                Icon::ChevronRight
+                            },
+                            "展开 / 收起替换栏 (Ctrl+H)",
+                            state.replace_open,
+                            if state.replace_open {
+                                pal.accent
+                            } else {
+                                pal.text_muted
+                            },
+                            pal,
+                        )
+                        .clicked()
+                        {
+                            state.replace_open = !state.replace_open;
+                            if state.replace_open {
+                                state.focus_replace_next_frame = true;
+                            }
+                        }
 
                         let resp = egui::Frame::none()
                             .fill(pal.bg_editor)
@@ -1891,6 +2342,155 @@ fn show_find_bar(
                             }
                         });
                     });
+
+                    // Row 2: Collapsible Q-style Replace row (Ctrl+H)
+                    if state.replace_open {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.add_space(22.0);
+
+                            let rep_resp = egui::Frame::none()
+                                .fill(pal.bg_editor)
+                                .stroke(Stroke::new(1.0_f32, pal.border_strong))
+                                .rounding(Rounding::same(9.0))
+                                .inner_margin(Margin::symmetric(8.0, 4.0))
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut state.replace_query)
+                                            .frame(false)
+                                            .hint_text(
+                                                RichText::new("替换为…").color(pal.text_muted),
+                                            )
+                                            .desired_width(229.0),
+                                    )
+                                })
+                                .inner;
+
+                            if state.focus_replace_next_frame {
+                                rep_resp.request_focus();
+                                state.focus_replace_next_frame = false;
+                            }
+
+                            let can_replace = !state.find_query.is_empty() && !matches.is_empty();
+                            let enter_replace = can_replace
+                                && rep_resp.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+                            // `替换` pill
+                            let (r1, resp1) = ui.allocate_exact_size(
+                                Vec2::new(50.0, 24.0),
+                                if can_replace {
+                                    Sense::click()
+                                } else {
+                                    Sense::hover()
+                                },
+                            );
+                            let (bg1, fg1) = if can_replace {
+                                if resp1.hovered() {
+                                    (pal.accent, Color32::WHITE)
+                                } else {
+                                    (pal.accent_soft, pal.accent)
+                                }
+                            } else {
+                                (pal.bg_surface, pal.text_muted)
+                            };
+                            ui.painter().rect_filled(r1, Rounding::same(8.0), bg1);
+                            let g1 = ui.fonts(|f| {
+                                f.layout_no_wrap("替换".to_string(), FontId::proportional(11.5), fg1)
+                            });
+                            theme::paint_galley_centered(ui.painter(), r1.center(), g1, fg1);
+
+                            // `全部替换` pill
+                            let (r2, resp2) = ui.allocate_exact_size(
+                                Vec2::new(68.0, 24.0),
+                                if can_replace {
+                                    Sense::click()
+                                } else {
+                                    Sense::hover()
+                                },
+                            );
+                            let (bg2, fg2) = if can_replace {
+                                if resp2.hovered() {
+                                    (pal.secondary, Color32::WHITE)
+                                } else {
+                                    (pal.secondary_soft, pal.secondary)
+                                }
+                            } else {
+                                (pal.bg_surface, pal.text_muted)
+                            };
+                            ui.painter().rect_filled(r2, Rounding::same(8.0), bg2);
+                            let g2 = ui.fonts(|f| {
+                                f.layout_no_wrap(
+                                    "全部替换".to_string(),
+                                    FontId::proportional(11.5),
+                                    fg2,
+                                )
+                            });
+                            theme::paint_galley_centered(ui.painter(), r2.center(), g2, fg2);
+
+                            if can_replace && (resp1.clicked() || enter_replace) {
+                                if let Some(&(line, col_1based)) =
+                                    matches.get(state.find_match_idx)
+                                {
+                                    let char_len = state.find_query.chars().count();
+                                    if editor.tabs[active_idx].replace_match_at(
+                                        line,
+                                        col_1based.saturating_sub(1),
+                                        char_len,
+                                        &state.replace_query,
+                                    ) {
+                                        actions.push(CodeViewAction::BufferEdited {
+                                            file: editor.tabs[active_idx].path.clone(),
+                                            tab_idx: active_idx,
+                                        });
+                                        let next_matches = editor.tabs[active_idx].find_matches(
+                                            &state.find_query,
+                                            state.find_case_sensitive,
+                                        );
+                                        if !next_matches.is_empty() {
+                                            let rep_end_col =
+                                                col_1based + state.replace_query.chars().count();
+                                            let next_idx = next_matches
+                                                .iter()
+                                                .position(|&(nl, nc)| {
+                                                    nl > line || (nl == line && nc >= rep_end_col)
+                                                })
+                                                .unwrap_or(0);
+                                            state.find_match_idx = next_idx;
+                                            let (nl, nc) = next_matches[state.find_match_idx];
+                                            let ls =
+                                                editor.tabs[active_idx].char_index_for_line(nl);
+                                            state.pending_scroll_to_line = Some(nl);
+                                            state.pending_cursor_char_idx =
+                                                Some(ls + nc.saturating_sub(1));
+                                        } else {
+                                            state.find_match_idx = 0;
+                                        }
+                                    }
+                                }
+                                if enter_replace {
+                                    rep_resp.request_focus();
+                                }
+                            } else if can_replace && resp2.clicked() {
+                                let count = editor.tabs[active_idx].replace_all(
+                                    &state.find_query,
+                                    &state.replace_query,
+                                    state.find_case_sensitive,
+                                );
+                                if count > 0 {
+                                    state.find_match_idx = 0;
+                                    actions.push(CodeViewAction::BufferEdited {
+                                        file: editor.tabs[active_idx].path.clone(),
+                                        tab_idx: active_idx,
+                                    });
+                                    actions.push(CodeViewAction::ShowToast(format!(
+                                        "已替换 {} 处",
+                                        count
+                                    )));
+                                }
+                            }
+                        });
+                    }
                 });
         });
 }
@@ -1912,18 +2512,18 @@ fn show_diff_view(
                 Stroke::new(1.0_f32, pal.border),
             );
             ui.horizontal(|ui| {
-                theme::badge(
-                    ui,
-                    if diff.staged { "已暂存差异" } else { "工作区差异" },
-                    if diff.staged { pal.success } else { pal.warning },
-                    if diff.staged {
-                        pal.success_soft
-                    } else {
-                        pal.debug_line_bg
-                    },
-                );
+                let is_commit = diff.path.starts_with("commit:");
+                let (badge_txt, badge_fg, badge_bg) = if is_commit {
+                    ("提交差异", pal.accent, pal.accent_soft)
+                } else if diff.staged {
+                    ("已暂存差异", pal.success, pal.success_soft)
+                } else {
+                    ("工作区差异", pal.warning, pal.debug_line_bg)
+                };
+                theme::badge(ui, badge_txt, badge_fg, badge_bg);
+                let display_path = diff.path.strip_prefix("commit:").unwrap_or(&diff.path);
                 ui.label(
-                    RichText::new(&diff.path)
+                    RichText::new(display_path)
                         .monospace()
                         .size(12.5)
                         .color(pal.text_primary),

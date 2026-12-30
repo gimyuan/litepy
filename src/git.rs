@@ -16,6 +16,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const MAX_UNTRACKED_PREVIEW_LINES: usize = 500;
 const MAX_UNTRACKED_PREVIEW_BYTES: u64 = 256 * 1024;
+const MAX_COMMIT_DIFF_LINES: usize = 3000;
 const RECENT_COMMIT_LIMIT: usize = 20;
 
 static GIT_EXECUTABLE: OnceLock<RwLock<String>> = OnceLock::new();
@@ -551,6 +552,77 @@ impl GitClient {
         })
     }
 
+    /// Shows a commit's summary and unified patch (`git show --stat --patch --no-color <hash>`),
+    /// capped cleanly at [`MAX_COMMIT_DIFF_LINES`] lines.
+    pub fn show_commit(repo_root: &Path, hash: &str) -> Result<String, String> {
+        let rev = hash.trim();
+        if rev.is_empty() {
+            return Err("提交哈希不能为空。".to_string());
+        }
+        if rev.starts_with('-') || rev.chars().any(char::is_whitespace) {
+            return Err("无效的提交哈希。".to_string());
+        }
+
+        let out = run_git(repo_root, &["show", "--stat", "--patch", "--no-color", rev])?;
+        if !out.success {
+            return Err(error_or_default(&out, &format!("获取提交 {rev} 变更失败")));
+        }
+
+        let mut capped = String::new();
+        let mut truncated = false;
+        for (line_count, raw_line) in out.stdout.lines().enumerate() {
+            if line_count >= MAX_COMMIT_DIFF_LINES {
+                truncated = true;
+                break;
+            }
+            capped.push_str(raw_line.strip_suffix('\r').unwrap_or(raw_line));
+            capped.push('\n');
+        }
+        if truncated {
+            capped.push_str(&format!(
+                "\\ ... (提交差异过大，已截断至前 {MAX_COMMIT_DIFF_LINES} 行)\n"
+            ));
+        }
+
+        Ok(capped)
+    }
+
+    /// Resolves a merge/stash conflict for `rel_path` by choosing `--ours` (local) or `--theirs` (remote)
+    /// and staging the resolved file (`git add -- <rel_path>`).
+    pub fn resolve_conflict(
+        repo_root: &Path,
+        rel_path: &str,
+        use_ours: bool,
+    ) -> Result<String, String> {
+        let path = rel_path.trim();
+        if path.is_empty() {
+            return Err("冲突文件路径不能为空。".to_string());
+        }
+
+        let side_flag = if use_ours { "--ours" } else { "--theirs" };
+        let checkout_out = run_git(repo_root, &["checkout", side_flag, "--", path])?;
+        if !checkout_out.success {
+            return Err(error_or_default(
+                &checkout_out,
+                &format!("采用{}版本失败: {path}", if use_ours { "本地" } else { "远端" }),
+            ));
+        }
+
+        let add_out = run_git(repo_root, &["add", "--", path])?;
+        if !add_out.success {
+            return Err(error_or_default(
+                &add_out,
+                &format!("标记冲突已解决失败: {path}"),
+            ));
+        }
+
+        Ok(format!(
+            "已采用{}版本并标记解决: {}",
+            if use_ours { "本地" } else { "远端" },
+            path
+        ))
+    }
+
     /// Updates an existing remote URL (`git remote set-url`) or adds the remote (`git remote add`).
     pub fn set_remote_url(
         repo_root: &Path,
@@ -823,6 +895,23 @@ impl GitWorker {
     pub fn request_create_branch(&self, repo_root: PathBuf, branch: String) {
         self.spawn_mutating_action("create_branch", repo_root, move |root| {
             GitClient::create_branch(root, &branch)
+        });
+    }
+
+    pub fn request_commit_diff(&self, repo_root: PathBuf, hash: String) {
+        self.spawn_task(move |tx| {
+            let result = GitClient::show_commit(&repo_root, &hash);
+            let _ = tx.send(GitTaskResult::Diff {
+                path: format!("commit:{hash}"),
+                staged: false,
+                result,
+            });
+        });
+    }
+
+    pub fn request_resolve_conflict(&self, repo_root: PathBuf, rel_path: String, use_ours: bool) {
+        self.spawn_mutating_action("resolve_conflict", repo_root, move |root| {
+            GitClient::resolve_conflict(root, &rel_path, use_ours)
         });
     }
 
@@ -1792,5 +1881,114 @@ mod tests {
             Some(initial_branch.as_str())
         );
         assert!(snap2.branches.contains(&"feat/demo".to_string()));
+    }
+
+    #[test]
+    fn test_show_commit_and_resolve_conflict() {
+        let dir = TempDirGuard::new("commit_diff_and_conflict");
+        let repo = dir.path();
+
+        assert!(run_git(repo, &["init"]).unwrap().success);
+        assert!(run_git(repo, &["config", "user.name", "LitePy Tester"])
+            .unwrap()
+            .success);
+        assert!(
+            run_git(repo, &["config", "user.email", "tester@litepy.local"])
+                .unwrap()
+                .success
+        );
+        assert!(run_git(repo, &["config", "commit.gpgsign", "false"])
+            .unwrap()
+            .success);
+        assert!(run_git(repo, &["config", "core.autocrlf", "false"])
+            .unwrap()
+            .success);
+
+        std::fs::write(repo.join("file.txt"), "base line\n").unwrap();
+        std::fs::write(repo.join("second.txt"), "base second\n").unwrap();
+        GitClient::stage_all(repo).unwrap();
+        GitClient::commit(repo, "base commit").unwrap();
+
+        let base_branch = GitClient::snapshot(repo).branch;
+
+        // Branch feature modifies both files
+        GitClient::create_branch(repo, "feature").unwrap();
+        std::fs::write(repo.join("file.txt"), "theirs value\n").unwrap();
+        std::fs::write(repo.join("second.txt"), "theirs second\n").unwrap();
+        GitClient::stage_all(repo).unwrap();
+        GitClient::commit(repo, "feature edits").unwrap();
+
+        let feat_hash = GitClient::snapshot(repo)
+            .recent_commits
+            .first()
+            .expect("feature commit present")
+            .hash
+            .clone();
+
+        // Reject unsafe/invalid hashes
+        assert!(GitClient::show_commit(repo, "").is_err());
+        assert!(GitClient::show_commit(repo, "--all").is_err());
+        assert!(GitClient::show_commit(repo, "abc def").is_err());
+
+        // Inspect commit diff via show_commit
+        let commit_diff =
+            GitClient::show_commit(repo, &feat_hash).expect("show_commit should succeed");
+        assert!(commit_diff.contains("feature edits"));
+        assert!(commit_diff.contains("-base line"));
+        assert!(commit_diff.contains("+theirs value"));
+
+        // Switch back to base branch and create conflicting edits
+        GitClient::checkout_branch(repo, &base_branch).unwrap();
+        std::fs::write(repo.join("file.txt"), "ours value\n").unwrap();
+        std::fs::write(repo.join("second.txt"), "ours second\n").unwrap();
+        GitClient::stage_all(repo).unwrap();
+        GitClient::commit(repo, "base conflicting edits").unwrap();
+
+        // Trigger a real merge conflict
+        let merge_out = run_git(repo, &["merge", "feature"]).unwrap();
+        assert!(!merge_out.success, "merge should report conflicts");
+
+        let snap_conflict = GitClient::snapshot(repo);
+        assert!(snap_conflict.entries.iter().any(|e| {
+            e.path == "file.txt"
+                && (e.index_status == Some(GitFileStatus::Conflicted)
+                    || e.worktree_status == Some(GitFileStatus::Conflicted))
+        }));
+        assert!(snap_conflict.entries.iter().any(|e| {
+            e.path == "second.txt"
+                && (e.index_status == Some(GitFileStatus::Conflicted)
+                    || e.worktree_status == Some(GitFileStatus::Conflicted))
+        }));
+
+        // Resolve file.txt with --ours (local)
+        let msg_ours = GitClient::resolve_conflict(repo, "file.txt", true)
+            .expect("resolve_conflict ours should succeed");
+        assert!(msg_ours.contains("本地"));
+        let file_content = std::fs::read_to_string(repo.join("file.txt")).unwrap();
+        assert_eq!(file_content, "ours value\n");
+        assert!(!file_content.contains("<<<<<<<"));
+
+        // Resolve second.txt with --theirs (remote)
+        let msg_theirs = GitClient::resolve_conflict(repo, "second.txt", false)
+            .expect("resolve_conflict theirs should succeed");
+        assert!(msg_theirs.contains("远端"));
+        let second_content = std::fs::read_to_string(repo.join("second.txt")).unwrap();
+        assert_eq!(second_content, "theirs second\n");
+        assert!(!second_content.contains("<<<<<<<"));
+
+        // Both files should now be staged with zero remaining conflicts
+        let snap_resolved = GitClient::snapshot(repo);
+        assert!(
+            !snap_resolved.entries.iter().any(|e| {
+                e.index_status == Some(GitFileStatus::Conflicted)
+                    || e.worktree_status == Some(GitFileStatus::Conflicted)
+            }),
+            "no conflicted files should remain: {:?}",
+            snap_resolved.entries
+        );
+        assert!(snap_resolved
+            .entries
+            .iter()
+            .any(|e| e.path == "second.txt" && e.index_status == Some(GitFileStatus::Modified)));
     }
 }

@@ -5,6 +5,7 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use egui::text::LayoutJob;
 use egui::{Color32, FontId, Stroke, TextFormat};
@@ -16,11 +17,17 @@ use syntect::highlighting::{
 use syntect::parsing::SyntaxSet;
 use syntect::util::LinesWithEndings;
 
-use crate::types::Breakpoint;
+use crate::types::{Breakpoint, LineEnding};
 use crate::workspace::{is_likely_binary, normalize_workspace_path};
 
 /// Maximum number of undo snapshots retained per open document tab.
 pub const MAX_UNDO_HISTORY: usize = 100;
+
+/// Maximum total byte footprint (16 MiB) of undo snapshots per document tab.
+pub const MAX_UNDO_BYTES: usize = 16 * 1024 * 1024;
+
+/// Time window (450 ms) for coalescing continuous single-keystroke typing into one undo step.
+const UNDO_COALESCE_WINDOW: Duration = Duration::from_millis(450);
 
 /// Maximum file size (32 MiB) allowed to be opened in the text editor.
 pub const MAX_OPEN_FILE_SIZE: u64 = 32 * 1024 * 1024;
@@ -67,9 +74,15 @@ pub struct DocumentTab {
     pub is_dirty: bool,
     pub cursor_line: usize,
     pub cursor_col: usize,
+    pub line_ending: LineEnding,
+    pub external_change_detected: bool,
     undo_stack: VecDeque<String>,
+    undo_total_bytes: usize,
+    last_undo_time: Option<Instant>,
     redo_stack: Vec<String>,
     saved_content: String,
+    saved_line_ending: LineEnding,
+    last_disk_mtime: Option<SystemTime>,
 }
 
 impl DocumentTab {
@@ -82,17 +95,25 @@ impl DocumentTab {
             is_dirty: false,
             cursor_line: 1,
             cursor_col: 1,
+            line_ending: LineEnding::Lf,
+            external_change_detected: false,
             undo_stack: VecDeque::new(),
+            undo_total_bytes: 0,
+            last_undo_time: None,
             redo_stack: Vec::new(),
             saved_content: String::new(),
+            saved_line_ending: LineEnding::Lf,
+            last_disk_mtime: None,
         }
     }
 
     /// Reads a text file from disk into a `DocumentTab`.
-    /// Refuses files larger than `MAX_OPEN_FILE_SIZE` or containing binary NUL bytes.
+    /// Detects CRLF vs LF, normalizes internal content to `\n`, records file mtime,
+    /// and refuses files larger than `MAX_OPEN_FILE_SIZE` or containing binary NUL bytes.
     pub fn from_file(path: PathBuf) -> Result<Self, String> {
         let normalized = normalize_path(&path);
-        let content = read_text_file(&normalized)?;
+        let (raw_content, mtime) = read_text_file_with_mtime(&normalized)?;
+        let (content, line_ending) = normalize_line_endings(raw_content);
         let title = normalized
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -107,8 +128,14 @@ impl DocumentTab {
             is_dirty: false,
             cursor_line: 1,
             cursor_col: 1,
+            line_ending,
+            external_change_detected: false,
             undo_stack: VecDeque::new(),
+            undo_total_bytes: 0,
+            last_undo_time: None,
             redo_stack: Vec::new(),
+            saved_line_ending: line_ending,
+            last_disk_mtime: mtime,
         })
     }
 
@@ -121,17 +148,66 @@ impl DocumentTab {
             .unwrap_or("")
     }
 
+    fn update_dirty_flag(&mut self) {
+        self.is_dirty =
+            self.content != self.saved_content || self.line_ending != self.saved_line_ending;
+    }
+
+    fn push_undo_raw(&mut self, snapshot: String) {
+        let snap_len = snapshot.len();
+        while self.undo_stack.len() >= MAX_UNDO_HISTORY
+            || (!self.undo_stack.is_empty() && self.undo_total_bytes + snap_len > MAX_UNDO_BYTES)
+        {
+            if let Some(evicted) = self.undo_stack.pop_front() {
+                self.undo_total_bytes = self.undo_total_bytes.saturating_sub(evicted.len());
+            } else {
+                break;
+            }
+        }
+        self.undo_total_bytes = self.undo_total_bytes.saturating_add(snap_len);
+        self.undo_stack.push_back(snapshot);
+    }
+
     /// Pushes a previous buffer snapshot onto the bounded undo history and clears redo history.
     pub fn push_undo(&mut self, previous_content: String) {
         if self.undo_stack.back().map(String::as_str) == Some(previous_content.as_str()) {
+            self.update_dirty_flag();
             return;
         }
-        if self.undo_stack.len() >= MAX_UNDO_HISTORY {
-            self.undo_stack.pop_front();
-        }
-        self.undo_stack.push_back(previous_content);
+        self.push_undo_raw(previous_content);
         self.redo_stack.clear();
-        self.is_dirty = self.content != self.saved_content;
+        self.last_undo_time = Some(Instant::now());
+        self.update_dirty_flag();
+    }
+
+    /// Coalescing undo push for continuous typing/backspacing: if the prior edit happened
+    /// within 450ms and the character-length delta is `<= 2`, keeps the earlier snapshot
+    /// instead of cloning the full buffer on every keystroke, while enforcing `MAX_UNDO_BYTES`.
+    pub fn push_undo_coalesced(&mut self, previous_content: String) {
+        let now = Instant::now();
+        let char_delta = self
+            .content
+            .chars()
+            .count()
+            .abs_diff(previous_content.chars().count());
+        let within_window = self
+            .last_undo_time
+            .map(|t| now.saturating_duration_since(t) < UNDO_COALESCE_WINDOW)
+            .unwrap_or(false);
+
+        if within_window && char_delta <= 2 && !self.undo_stack.is_empty() {
+            self.redo_stack.clear();
+            self.last_undo_time = Some(now);
+            self.update_dirty_flag();
+            return;
+        }
+
+        if self.undo_stack.back().map(String::as_str) != Some(previous_content.as_str()) {
+            self.push_undo_raw(previous_content);
+        }
+        self.redo_stack.clear();
+        self.last_undo_time = Some(now);
+        self.update_dirty_flag();
     }
 
     /// Snapshots the current buffer content onto the undo stack before an in-place edit.
@@ -157,9 +233,11 @@ impl DocumentTab {
         let Some(prev) = self.undo_stack.pop_back() else {
             return false;
         };
+        self.undo_total_bytes = self.undo_total_bytes.saturating_sub(prev.len());
         let current = std::mem::replace(&mut self.content, prev);
         self.redo_stack.push(current);
-        self.is_dirty = self.content != self.saved_content;
+        self.last_undo_time = None;
+        self.update_dirty_flag();
         true
     }
 
@@ -170,11 +248,9 @@ impl DocumentTab {
             return false;
         };
         let current = std::mem::replace(&mut self.content, next);
-        if self.undo_stack.len() >= MAX_UNDO_HISTORY {
-            self.undo_stack.pop_front();
-        }
-        self.undo_stack.push_back(current);
-        self.is_dirty = self.content != self.saved_content;
+        self.push_undo_raw(current);
+        self.last_undo_time = None;
+        self.update_dirty_flag();
         true
     }
 
@@ -190,21 +266,59 @@ impl DocumentTab {
         !self.redo_stack.is_empty()
     }
 
-    /// Writes the document content to its associated file path.
+    /// Changes the line ending style (`LF` / `CRLF`) and marks the document dirty if changed.
+    pub fn set_line_ending(&mut self, le: LineEnding) {
+        if self.line_ending != le {
+            self.line_ending = le;
+            self.is_dirty = true;
+        }
+    }
+
+    /// Checks whether the backing file on disk has been modified since last load/save.
+    pub fn check_external_change(&self) -> bool {
+        let Some(path) = self.path.as_ref() else {
+            return false;
+        };
+        let Ok(meta) = fs::metadata(path) else {
+            return false;
+        };
+        let Ok(disk_mtime) = meta.modified() else {
+            return false;
+        };
+        match self.last_disk_mtime {
+            Some(recorded) => disk_mtime != recorded,
+            None => false,
+        }
+    }
+
+    /// Serializes internal `\n`-normalized content using `self.line_ending`.
+    fn serialized_content(&self) -> std::borrow::Cow<'_, str> {
+        match self.line_ending {
+            LineEnding::Lf => std::borrow::Cow::Borrowed(&self.content),
+            LineEnding::Crlf => std::borrow::Cow::Owned(self.content.replace('\n', "\r\n")),
+        }
+    }
+
+    /// Writes the document content to its associated file path, preserving `line_ending`.
     pub fn save(&mut self) -> Result<(), String> {
         let Some(path) = self.path.as_ref() else {
             return Err("Document has no file path; use save_as first".to_string());
         };
-        fs::write(path, &self.content)
+        let serialized = self.serialized_content();
+        fs::write(path, serialized.as_bytes())
             .map_err(|e| format!("Failed to save {}: {}", path.display(), e))?;
         self.saved_content = self.content.clone();
+        self.saved_line_ending = self.line_ending;
+        self.last_disk_mtime = fs::metadata(path).and_then(|m| m.modified()).ok();
+        self.external_change_detected = false;
         self.is_dirty = false;
         Ok(())
     }
 
-    /// Writes the document content to `path`, updating the tab's path and title.
+    /// Writes the document content to `path`, updating the tab's path, title, and mtime.
     pub fn save_as(&mut self, path: PathBuf) -> Result<(), String> {
-        fs::write(&path, &self.content)
+        let serialized = self.serialized_content();
+        fs::write(&path, serialized.as_bytes())
             .map_err(|e| format!("Failed to save {}: {}", path.display(), e))?;
         let normalized = normalize_path(&path);
         self.title = normalized
@@ -212,23 +326,31 @@ impl DocumentTab {
             .map(|n| n.to_string_lossy().into_owned())
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| normalized.display().to_string());
+        self.last_disk_mtime = fs::metadata(&normalized).and_then(|m| m.modified()).ok();
         self.path = Some(normalized);
         self.saved_content = self.content.clone();
+        self.saved_line_ending = self.line_ending;
+        self.external_change_detected = false;
         self.is_dirty = false;
         Ok(())
     }
 
-    /// Reloads the document from disk.
+    /// Reloads the document from disk, updating `line_ending`, `last_disk_mtime`, and clearing `external_change_detected`.
     pub fn reload(&mut self) -> Result<(), String> {
         let Some(path) = self.path.as_ref() else {
             return Err("Cannot reload an untitled document".to_string());
         };
-        let disk_content = read_text_file(path)?;
+        let (raw_content, mtime) = read_text_file_with_mtime(path)?;
+        let (disk_content, line_ending) = normalize_line_endings(raw_content);
         if self.content != disk_content {
             let previous = std::mem::replace(&mut self.content, disk_content.clone());
             self.push_undo(previous);
         }
+        self.line_ending = line_ending;
+        self.saved_line_ending = line_ending;
         self.saved_content = disk_content;
+        self.last_disk_mtime = mtime;
+        self.external_change_detected = false;
         self.is_dirty = false;
         Ok(())
     }
@@ -273,6 +395,196 @@ impl DocumentTab {
             }
         }
         matches
+    }
+
+    /// Replaces a single match at `(line_1based, char_col_0based)` spanning `match_char_len` chars.
+    /// Records an undo snapshot and updates `is_dirty`. Returns `true` if a replacement was applied.
+    pub fn replace_match_at(
+        &mut self,
+        line_1based: usize,
+        char_col_0based: usize,
+        match_char_len: usize,
+        replacement: &str,
+    ) -> bool {
+        if line_1based == 0 || match_char_len == 0 {
+            return false;
+        }
+        let mut current_line = 1usize;
+        let mut line_start_byte = 0usize;
+        if line_1based > 1 {
+            let mut found = false;
+            for (b_idx, ch) in self.content.char_indices() {
+                if ch == '\n' {
+                    current_line += 1;
+                    if current_line == line_1based {
+                        line_start_byte = b_idx + 1;
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if !found {
+                return false;
+            }
+        }
+
+        let line_slice = &self.content[line_start_byte..];
+        let line_end_rel = line_slice.find('\n').unwrap_or(line_slice.len());
+        let line_str = &line_slice[..line_end_rel];
+
+        let mut start_rel: Option<usize> = None;
+        let mut end_rel: Option<usize> = None;
+        for (c_idx, (b_idx, ch)) in line_str.char_indices().enumerate() {
+            if c_idx == char_col_0based {
+                start_rel = Some(b_idx);
+            }
+            if c_idx == char_col_0based + match_char_len {
+                end_rel = Some(b_idx);
+                break;
+            }
+            if c_idx + 1 == char_col_0based + match_char_len {
+                end_rel = Some(b_idx + ch.len_utf8());
+            }
+        }
+
+        let (Some(start_b), Some(end_b)) = (start_rel, end_rel) else {
+            return false;
+        };
+        if start_b > end_b || end_b > line_str.len() {
+            return false;
+        }
+
+        let abs_start = line_start_byte + start_b;
+        let abs_end = line_start_byte + end_b;
+        let previous = self.content.clone();
+        self.content.replace_range(abs_start..abs_end, replacement);
+        self.push_undo(previous);
+        true
+    }
+
+    /// Replaces all occurrences of `query` with `replacement` in a single atomic undo snapshot.
+    /// Returns the number of replacements made.
+    pub fn replace_all(&mut self, query: &str, replacement: &str, case_sensitive: bool) -> usize {
+        if query.is_empty() {
+            return 0;
+        }
+
+        let mut count = 0usize;
+        let mut out = String::with_capacity(self.content.len());
+
+        if case_sensitive {
+            let mut last = 0usize;
+            for (pos, _) in self.content.match_indices(query) {
+                out.push_str(&self.content[last..pos]);
+                out.push_str(replacement);
+                last = pos + query.len();
+                count += 1;
+            }
+            if count == 0 {
+                return 0;
+            }
+            out.push_str(&self.content[last..]);
+        } else {
+            // Case-insensitive replacement per char slice to remain Unicode-safe.
+            let needle_chars: Vec<char> = query.to_lowercase().chars().collect();
+            let hay_chars: Vec<char> = self.content.chars().collect();
+            let hay_lower: Vec<char> = hay_chars
+                .iter()
+                .map(|c| c.to_lowercase().next().unwrap_or(*c))
+                .collect();
+            let nlen = needle_chars.len();
+            if nlen == 0 || nlen > hay_lower.len() {
+                return 0;
+            }
+
+            let mut i = 0usize;
+            while i < hay_chars.len() {
+                if i + nlen <= hay_lower.len() && hay_lower[i..i + nlen] == needle_chars[..] {
+                    out.push_str(replacement);
+                    i += nlen;
+                    count += 1;
+                } else {
+                    out.push(hay_chars[i]);
+                    i += 1;
+                }
+            }
+            if count == 0 {
+                return 0;
+            }
+        }
+
+        let previous = std::mem::replace(&mut self.content, out);
+        self.push_undo(previous);
+        count
+    }
+
+    /// Finds the matching bracket (`()`, `[]`, `{}`) for the character at `cursor_char_idx`
+    /// or `cursor_char_idx - 1`, skipping simple quoted strings and tracking nesting depth.
+    /// Returns `(bracket_char_idx, match_char_idx)`.
+    pub fn find_matching_bracket(content: &str, cursor_char_idx: usize) -> Option<(usize, usize)> {
+        let chars: Vec<char> = content.chars().collect();
+        if chars.is_empty() {
+            return None;
+        }
+
+        let probe_idx = if cursor_char_idx < chars.len() && is_bracket(chars[cursor_char_idx]) {
+            cursor_char_idx
+        } else if cursor_char_idx > 0
+            && cursor_char_idx - 1 < chars.len()
+            && is_bracket(chars[cursor_char_idx - 1])
+        {
+            cursor_char_idx - 1
+        } else {
+            return None;
+        };
+
+        // Precompute simple quoted-string mask so brackets inside `"..."` / `'...'` don't confuse nesting.
+        let in_str = compute_simple_string_mask(&chars);
+        if in_str[probe_idx] {
+            return None;
+        }
+
+        let ch = chars[probe_idx];
+        match ch {
+            '(' | '[' | '{' => {
+                let target = matching_close(ch)?;
+                let mut depth = 0usize;
+                for (i, &c) in chars.iter().enumerate().skip(probe_idx) {
+                    if in_str[i] {
+                        continue;
+                    }
+                    if c == ch {
+                        depth += 1;
+                    } else if c == target {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some((probe_idx, i));
+                        }
+                    }
+                }
+                None
+            }
+            ')' | ']' | '}' => {
+                let target = matching_open(ch)?;
+                let mut depth = 0usize;
+                for i in (0..=probe_idx).rev() {
+                    if in_str[i] {
+                        continue;
+                    }
+                    let c = chars[i];
+                    if c == ch {
+                        depth += 1;
+                    } else if c == target {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some((probe_idx, i));
+                        }
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
     }
 
     /// Updates `cursor_line` and `cursor_col` (1-based) from an `egui` char cursor index.
@@ -1415,7 +1727,59 @@ fn build_vibrant_themes() -> Vec<(String, Theme)> {
         .collect()
 }
 
-fn read_text_file(path: &Path) -> Result<String, String> {
+fn is_bracket(ch: char) -> bool {
+    matches!(ch, '(' | ')' | '[' | ']' | '{' | '}')
+}
+
+fn matching_close(open: char) -> Option<char> {
+    match open {
+        '(' => Some(')'),
+        '[' => Some(']'),
+        '{' => Some('}'),
+        _ => None,
+    }
+}
+
+fn matching_open(close: char) -> Option<char> {
+    match close {
+        ')' => Some('('),
+        ']' => Some('['),
+        '}' => Some('{'),
+        _ => None,
+    }
+}
+
+fn compute_simple_string_mask(chars: &[char]) -> Vec<bool> {
+    let mut mask = vec![false; chars.len()];
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
+    for (i, &ch) in chars.iter().enumerate() {
+        if let Some(q) = in_quote {
+            mask[i] = true;
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q || ch == '\n' {
+                in_quote = None;
+            }
+        } else if ch == '"' || ch == '\'' {
+            in_quote = Some(ch);
+            mask[i] = true;
+        }
+    }
+    mask
+}
+
+fn normalize_line_endings(raw: String) -> (String, LineEnding) {
+    if raw.contains("\r\n") {
+        (raw.replace("\r\n", "\n"), LineEnding::Crlf)
+    } else {
+        (raw, LineEnding::Lf)
+    }
+}
+
+fn read_text_file_with_mtime(path: &Path) -> Result<(String, Option<SystemTime>), String> {
     let metadata = fs::metadata(path)
         .map_err(|e| format!("Failed to access {}: {}", path.display(), e))?;
     if !metadata.is_file() {
@@ -1429,6 +1793,7 @@ fn read_text_file(path: &Path) -> Result<String, String> {
             path.display()
         ));
     }
+    let mtime = metadata.modified().ok();
 
     let bytes =
         fs::read(path).map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
@@ -1439,10 +1804,11 @@ fn read_text_file(path: &Path) -> Result<String, String> {
         ));
     }
 
-    match String::from_utf8(bytes) {
-        Ok(text) => Ok(text),
-        Err(err) => Ok(String::from_utf8_lossy(err.as_bytes()).into_owned()),
-    }
+    let text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    };
+    Ok((text, mtime))
 }
 
 fn hash_str(s: &str) -> u64 {
@@ -1885,5 +2251,119 @@ mod tests {
         right_state.close_all_tabs();
         assert!(right_state.tabs.is_empty());
         assert_eq!(right_state.active_tab, None);
+    }
+
+    #[test]
+    fn test_crlf_preservation_and_external_mtime_detection() {
+        let dir = make_temp_dir("crlf_mtime");
+        let file = dir.join("win.py");
+        fs::write(&file, "a = 1\r\nb = 2\r\n").unwrap();
+
+        let mut doc = DocumentTab::from_file(file.clone()).expect("load crlf");
+        assert_eq!(doc.line_ending, LineEnding::Crlf);
+        assert_eq!(doc.content, "a = 1\nb = 2\n");
+        assert!(!doc.is_dirty);
+        assert!(!doc.check_external_change());
+
+        // Saving preserves CRLF on disk.
+        doc.set_content("a = 10\nb = 20\n".to_string());
+        doc.save().expect("save crlf");
+        assert_eq!(fs::read(&file).unwrap(), b"a = 10\r\nb = 20\r\n");
+        assert!(!doc.check_external_change());
+
+        // Converting line ending marks dirty and writes LF.
+        doc.set_line_ending(LineEnding::Lf);
+        assert!(doc.is_dirty);
+        doc.save().expect("save lf");
+        assert_eq!(fs::read(&file).unwrap(), b"a = 10\nb = 20\n");
+
+        // External modification with bumped mtime is detected and cleared on reload.
+        std::thread::sleep(Duration::from_millis(30));
+        fs::write(&file, "external = 99\r\n").unwrap();
+        assert!(doc.check_external_change());
+
+        doc.reload().expect("reload");
+        assert_eq!(doc.line_ending, LineEnding::Crlf);
+        assert_eq!(doc.content, "external = 99\n");
+        assert!(!doc.check_external_change());
+        assert!(!doc.external_change_detected);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_find_replace_at_and_replace_all() {
+        let mut doc = DocumentTab::new_untitled("replace.py");
+        doc.content = "foo = 1\nFoo = foo + FOO\n".to_string();
+
+        // Replace single match on line 2, 0-based col 6 (`foo`).
+        assert!(doc.replace_match_at(2, 6, 3, "bar"));
+        assert_eq!(doc.content, "foo = 1\nFoo = bar + FOO\n");
+        assert!(doc.is_dirty);
+
+        // Undo reverts single replace cleanly.
+        assert!(doc.undo());
+        assert_eq!(doc.content, "foo = 1\nFoo = foo + FOO\n");
+
+        // Case-insensitive replace_all in one atomic undo step.
+        let replaced = doc.replace_all("foo", "baz", false);
+        assert_eq!(replaced, 4);
+        assert_eq!(doc.content, "baz = 1\nbaz = baz + baz\n");
+        assert!(doc.undo());
+        assert_eq!(doc.content, "foo = 1\nFoo = foo + FOO\n");
+
+        // Case-sensitive replace_all.
+        let cs = doc.replace_all("foo", "qux", true);
+        assert_eq!(cs, 2);
+        assert_eq!(doc.content, "qux = 1\nFoo = qux + FOO\n");
+    }
+
+    #[test]
+    fn test_undo_coalescing_and_byte_cap() {
+        let mut doc = DocumentTab::new_untitled("coalesce.txt");
+
+        // First edit pushes initial snapshot ("") and sets last_undo_time.
+        let prev1 = doc.content.clone();
+        doc.content.push('a');
+        doc.push_undo_coalesced(prev1);
+        assert_eq!(doc.undo_stack.len(), 1);
+
+        // Rapid consecutive single-char edits coalesce into the same undo step.
+        for ch in ['b', 'c', 'd'] {
+            let prev = doc.content.clone();
+            doc.content.push(ch);
+            doc.push_undo_coalesced(prev);
+        }
+        assert_eq!(doc.content, "abcd");
+        assert_eq!(doc.undo_stack.len(), 1);
+        assert!(doc.undo());
+        assert_eq!(doc.content, "");
+
+        // Byte cap evicts oldest snapshots when exceeding MAX_UNDO_BYTES.
+        let mut capped = DocumentTab::new_untitled("cap.txt");
+        let chunk = "x".repeat(4 * 1024 * 1024); // 4 MiB each -> max ~4 snapshots under 16 MiB
+        for i in 0..6 {
+            let snap = format!("{i}{chunk}");
+            capped.content = format!("next-{i}");
+            capped.push_undo(snap);
+        }
+        assert!(capped.undo_total_bytes <= MAX_UNDO_BYTES);
+        assert!(capped.undo_stack.len() <= 4);
+    }
+
+    #[test]
+    fn test_find_matching_bracket() {
+        let code = "fn foo(a: [i32; 2]) { let s = \")\"; }";
+        // Opening `(` at index 6 matches `)` at index 18 (not the `)` inside `")"`).
+        assert_eq!(DocumentTab::find_matching_bracket(code, 6), Some((6, 18)));
+        // Cursor right after `)` at index 19 checks index 18 and matches back to 6.
+        assert_eq!(DocumentTab::find_matching_bracket(code, 19), Some((18, 6)));
+        // Nested `[` at 10 matches `]` at 17.
+        assert_eq!(DocumentTab::find_matching_bracket(code, 10), Some((10, 17)));
+        // `{` at 20 matches `}` at 35.
+        assert_eq!(DocumentTab::find_matching_bracket(code, 20), Some((20, 35)));
+        // Bracket inside string literal returns None.
+        let quote_bracket = code.find("\")\"").unwrap() + 1;
+        assert_eq!(DocumentTab::find_matching_bracket(code, quote_bracket), None);
     }
 }
