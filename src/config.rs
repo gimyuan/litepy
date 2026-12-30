@@ -1,4 +1,4 @@
-use crate::types::{AppSettings, OpenFolderBehavior};
+use crate::types::{detect_default_git, detect_default_python, AppSettings, OpenFolderBehavior};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,7 +12,11 @@ fn default_theme() -> String {
 }
 
 fn default_python_path() -> String {
-    AppSettings::default().python_path
+    detect_default_python()
+}
+
+fn default_git_path() -> String {
+    detect_default_git()
 }
 
 fn default_font_size() -> f32 {
@@ -36,6 +40,8 @@ pub struct PersistedConfig {
     pub syntax_theme: String,
     #[serde(default = "default_python_path")]
     pub python_path: String,
+    #[serde(default = "default_git_path")]
+    pub git_path: String,
     #[serde(default = "default_font_size")]
     pub font_size: f32,
     #[serde(default = "default_tab_size")]
@@ -52,6 +58,7 @@ impl Default for PersistedConfig {
             ui_theme: default_theme(),
             syntax_theme: default_theme(),
             python_path: app.python_path,
+            git_path: app.git_path,
             font_size: app.font_size,
             tab_size: app.tab_size,
         }
@@ -86,11 +93,24 @@ pub fn load_config() -> PersistedConfig {
 
 /// Loads persisted configuration from an explicit path.
 /// Never panics; falls back to `PersistedConfig::default()` if missing or corrupt.
+/// Automatically upgrades legacy bare `"python"` / `"git"` (or empty) paths to detected real paths.
 pub fn load_config_from(path: &Path) -> PersistedConfig {
     let Ok(raw) = fs::read_to_string(path) else {
         return PersistedConfig::default();
     };
-    serde_json::from_str::<PersistedConfig>(&raw).unwrap_or_default()
+    let mut cfg = serde_json::from_str::<PersistedConfig>(&raw).unwrap_or_default();
+
+    let py_trimmed = cfg.python_path.trim();
+    if py_trimmed.is_empty() || py_trimmed.eq_ignore_ascii_case("python") {
+        cfg.python_path = detect_default_python();
+    }
+
+    let git_trimmed = cfg.git_path.trim();
+    if git_trimmed.is_empty() || git_trimmed.eq_ignore_ascii_case("git") {
+        cfg.git_path = detect_default_git();
+    }
+
+    cfg
 }
 
 /// Saves configuration as pretty JSON to the default config location.
@@ -144,6 +164,7 @@ mod tests {
             ui_theme: "emerald-forest".to_string(),
             syntax_theme: "aurora-dark".to_string(),
             python_path: r"D:\python3.9.10\python.exe".to_string(),
+            git_path: r"C:\Program Files\Git\cmd\git.exe".to_string(),
             font_size: 16.0,
             tab_size: 2,
         };
@@ -200,8 +221,51 @@ mod tests {
             OpenFolderBehavior::CurrentWindow
         );
         assert_eq!(loaded.syntax_theme, "strawberry-milk");
-        assert_eq!(loaded.python_path, "python");
+        assert_eq!(loaded.python_path, detect_default_python());
+        assert_eq!(loaded.git_path, detect_default_git());
         assert_eq!(loaded.tab_size, 4);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_detect_default_python_and_git_find_real_binaries() {
+        let py = detect_default_python();
+        assert!(
+            Path::new(&py).is_file(),
+            "detect_default_python should resolve a real existing python binary, got: {py}"
+        );
+        assert!(
+            !py.to_ascii_lowercase().contains("windowsapps"),
+            "should prefer real python over WindowsApps stub, got: {py}"
+        );
+
+        let git = detect_default_git();
+        assert!(
+            Path::new(&git).is_file(),
+            "detect_default_git should resolve a real existing git binary, got: {git}"
+        );
+    }
+
+    #[test]
+    fn test_legacy_bare_python_and_git_auto_upgrade() {
+        let dir = unique_temp_dir("legacy_upgrade");
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let legacy = dir.join("legacy.json");
+        fs::write(
+            &legacy,
+            r#"{
+                "python_path": "python",
+                "git_path": "git"
+            }"#,
+        )
+        .expect("write legacy json");
+
+        let loaded = load_config_from(&legacy);
+        assert_eq!(loaded.python_path, detect_default_python());
+        assert_eq!(loaded.git_path, detect_default_git());
+        assert!(Path::new(&loaded.python_path).is_file());
+        assert!(Path::new(&loaded.git_path).is_file());
 
         let _ = fs::remove_dir_all(&dir);
     }

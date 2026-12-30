@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 use crate::config::{self, PersistedConfig};
 use crate::dap::{detect_workspace_python, DebugController, RunEvent, ScriptRunner};
 use crate::editor::{EditorState, SyntaxHighlighter};
-use crate::git::{GitTaskResult, GitWorker};
+use crate::git::{set_git_executable, GitTaskResult, GitWorker};
 use crate::intel::CodeIntel;
+use crate::terminal::{EmbeddedTerminal, TerminalEvent};
 use crate::types::{
     current_process_memory_mb, AppSettings, DebugEvent, DebugState, DefinitionLocation,
     GitRepoSnapshot, OpenFolderBehavior,
@@ -49,6 +50,7 @@ pub struct LitePyApp {
     git_snapshot: GitRepoSnapshot,
     debug: DebugController,
     runner: ScriptRunner,
+    terminal: EmbeddedTerminal,
     stop_on_entry: bool,
     had_recent_error: bool,
 
@@ -80,12 +82,15 @@ impl LitePyApp {
 
         let settings = AppSettings {
             python_path: cfg.python_path,
+            git_path: cfg.git_path,
             font_size: cfg.font_size.clamp(11.0, 24.0),
             tab_size: match cfg.tab_size {
                 2 | 4 | 8 => cfg.tab_size,
                 _ => 4,
             },
         };
+
+        set_git_executable(&settings.git_path);
 
         let settings_modal = SettingsModalState {
             selected_syntax_theme: Some(syntax_name),
@@ -123,6 +128,7 @@ impl LitePyApp {
             git_snapshot: GitRepoSnapshot::default(),
             debug: DebugController::new(),
             runner: ScriptRunner::new(),
+            terminal: EmbeddedTerminal::new(),
             stop_on_entry: false,
             had_recent_error: false,
             sidebar: SidebarState::default(),
@@ -173,6 +179,7 @@ impl LitePyApp {
             ui_theme: self.theme_kind.key().to_string(),
             syntax_theme,
             python_path: self.settings.python_path.clone(),
+            git_path: self.settings.git_path.clone(),
             font_size: self.settings.font_size,
             tab_size: self.settings.tab_size,
         };
@@ -260,12 +267,15 @@ impl LitePyApp {
                 self.workspace = Some(ws);
                 self.detected_venv = detect_workspace_python(&root);
                 self.intel.index_workspace(&root);
+                self.terminal.set_working_dir(&root);
+                self.debug_panel.terminal_cwd_display = root.display().to_string();
                 self.last_folder = Some(root.clone());
                 self.save_persisted_config();
                 self.sidebar.expanded_dirs.clear();
                 self.sidebar.search_results.clear();
                 self.sidebar.has_searched = false;
                 self.sidebar.git.status_banner = None;
+                self.sidebar.git.editing_remote = false;
                 self.sidebar.git.busy_label = "刷新中…".to_string();
                 self.git_worker.request_snapshot(root.clone());
                 self.set_toast(format!("已打开 {}", root.display()));
@@ -657,6 +667,33 @@ impl LitePyApp {
             }
         }
 
+        for ev in self.terminal.poll_events() {
+            match ev {
+                TerminalEvent::Started { cwd } => {
+                    self.debug_panel.terminal_cwd_display = cwd.display().to_string();
+                }
+                TerminalEvent::CwdChanged(cwd) => {
+                    self.debug_panel.terminal_cwd_display = cwd.display().to_string();
+                }
+                TerminalEvent::Output { is_stderr, text } => {
+                    self.debug_panel.push_terminal(
+                        if is_stderr { "stderr" } else { "stdout" },
+                        text,
+                    );
+                }
+                TerminalEvent::Exited(code) => {
+                    let msg = match code {
+                        Some(c) => format!("[终端已退出, code {}]", c),
+                        None => "[终端已停止]".to_string(),
+                    };
+                    self.debug_panel.push_terminal("system", msg);
+                }
+                TerminalEvent::Error(err) => {
+                    self.debug_panel.push_terminal("error", err);
+                }
+            }
+        }
+
         for ev in self.debug.poll_events() {
             match ev {
                 DebugEvent::StateChanged(new_state) => match new_state {
@@ -723,7 +760,7 @@ impl LitePyApp {
     }
 
     fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
-        let (ctrl_f5, f5, shift_f5, f10, f11, shift_f11, f12, alt_left, alt_right) =
+        let (ctrl_f5, f5, shift_f5, f10, f11, shift_f11, f12, alt_left, alt_right, ctrl_backtick) =
             ctx.input(|i| {
                 let cf5 = i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::F5);
                 let f5 = !i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::F5);
@@ -734,12 +771,22 @@ impl LitePyApp {
                 let f12 = i.key_pressed(egui::Key::F12);
                 let al = i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft);
                 let ar = i.modifiers.alt && i.key_pressed(egui::Key::ArrowRight);
-                (cf5, f5, sf5, f10, f11, sf11, f12, al, ar)
+                let cb = i.modifiers.ctrl && i.key_pressed(egui::Key::Backtick);
+                (cf5, f5, sf5, f10, f11, sf11, f12, al, ar, cb)
             });
 
         let is_paused = matches!(self.debug.state(), DebugState::Paused { .. });
 
-        if ctrl_f5 {
+        if ctrl_backtick {
+            if self.debug_panel.visible && self.debug_panel.active_tab == DebugPanelTab::Terminal {
+                self.debug_panel.visible = false;
+            } else {
+                self.debug_panel.visible = true;
+                self.debug_panel.active_tab = DebugPanelTab::Terminal;
+                self.debug_panel.focus_terminal_next_frame = true;
+                self.ensure_terminal_started();
+            }
+        } else if ctrl_f5 {
             self.run_active_python_file();
         } else if f5 {
             if is_paused {
@@ -1833,10 +1880,28 @@ impl LitePyApp {
         }
     }
 
+    fn ensure_terminal_started(&mut self) {
+        if self.terminal.is_running() {
+            return;
+        }
+        let cwd = self
+            .workspace
+            .as_ref()
+            .map(|w| w.root().to_path_buf())
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
+        self.debug_panel.terminal_cwd_display = cwd.display().to_string();
+        if let Err(err) = self.terminal.start(&cwd) {
+            self.debug_panel.push_terminal("error", err.clone());
+            self.set_toast(err);
+        }
+    }
+
     fn show_settings_window(&mut self, ctx: &egui::Context) {
         let pal = self.palette;
         let mood = self.current_mascot_mood();
         let prev_python = self.settings.python_path.clone();
+        let prev_git = self.settings.git_path.clone();
         let outcome = settings_modal::show(
             ctx,
             &mut self.settings_modal,
@@ -1857,6 +1922,12 @@ impl LitePyApp {
         }
         if self.settings.python_path != prev_python {
             self.intel.set_python_path(&self.settings.python_path);
+        }
+        if self.settings.git_path != prev_git {
+            set_git_executable(&self.settings.git_path);
+            if let Some(root) = self.git_repo_root() {
+                self.git_worker.request_snapshot(root);
+            }
         }
         if outcome.config_changed {
             self.save_persisted_config();
@@ -1959,6 +2030,11 @@ impl LitePyApp {
             GitPanelAction::StashDrop(stash_ref) => {
                 self.sidebar.git.busy_label = "删除储藏中…".to_string();
                 self.git_worker.request_stash_drop(root, stash_ref);
+            }
+            GitPanelAction::SetRemoteUrl { remote_name, url } => {
+                self.sidebar.git.busy_label = "更新远端地址…".to_string();
+                self.git_worker
+                    .request_set_remote_url(root, remote_name, url);
             }
             GitPanelAction::Commit(msg) => {
                 self.sidebar.git.busy_label = "提交中…".to_string();
@@ -2075,6 +2151,46 @@ impl LitePyApp {
             }
             DebugPanelAction::ClearConsole => {
                 self.debug_panel.console_lines.clear();
+            }
+            DebugPanelAction::SwitchToTerminal => {
+                self.ensure_terminal_started();
+            }
+            DebugPanelAction::RunTerminalCommand(cmd) => {
+                self.ensure_terminal_started();
+                let cwd_tag = self
+                    .terminal
+                    .cwd()
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| self.terminal.cwd().display().to_string());
+                self.debug_panel
+                    .push_terminal("prompt", format!("PS {}> {}", cwd_tag, cmd));
+                if let Err(err) = self.terminal.send_command(&cmd) {
+                    self.debug_panel.push_terminal("error", err);
+                }
+            }
+            DebugPanelAction::ClearTerminal => {
+                self.debug_panel.terminal_lines.clear();
+            }
+            DebugPanelAction::RestartTerminal => {
+                let cwd = self
+                    .workspace
+                    .as_ref()
+                    .map(|w| w.root().to_path_buf())
+                    .or_else(|| std::env::current_dir().ok())
+                    .unwrap_or_else(|| PathBuf::from("."));
+                self.debug_panel.terminal_lines.clear();
+                match self.terminal.restart(&cwd) {
+                    Ok(()) => {
+                        self.debug_panel.terminal_cwd_display = cwd.display().to_string();
+                        self.debug_panel
+                            .push_terminal("system", format!("[已重启终端: {}]", cwd.display()));
+                    }
+                    Err(err) => {
+                        self.debug_panel.push_terminal("error", err);
+                    }
+                }
             }
             DebugPanelAction::ClosePanel => {
                 self.debug_panel.visible = false;
@@ -2202,8 +2318,8 @@ impl eframe::App for LitePyApp {
             let dbg_state = self.debug.state().clone();
             egui::TopBottomPanel::bottom("debug_panel")
                 .resizable(true)
-                .default_height(170.0)
-                .min_height(120.0)
+                .default_height(210.0)
+                .min_height(150.0)
                 .max_height(460.0)
                 .show_separator_line(false)
                 .frame(theme::panel_frame(pal.bg_panel))
@@ -2254,10 +2370,16 @@ impl eframe::App for LitePyApp {
         self.show_open_folder_choice_modal(ctx);
         self.show_settings_window(ctx);
 
-        if self.runner.is_running() {
+        if self.runner.is_running()
+            || (self.terminal.is_running()
+                && self.debug_panel.visible
+                && self.debug_panel.active_tab == DebugPanelTab::Terminal)
+        {
             ctx.request_repaint_after(Duration::from_millis(60));
         } else if self.is_debug_active() || self.git_worker.is_busy() {
             ctx.request_repaint_after(Duration::from_millis(100));
+        } else if self.terminal.is_running() {
+            ctx.request_repaint_after(Duration::from_millis(250));
         } else {
             ctx.request_repaint_after(Duration::from_secs(1));
         }

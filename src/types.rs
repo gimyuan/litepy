@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
 
@@ -25,6 +26,7 @@ impl OpenFolderBehavior {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
     pub python_path: String,
+    pub git_path: String,
     pub font_size: f32,
     pub tab_size: usize,
 }
@@ -32,11 +34,135 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            python_path: "python".to_string(),
+            python_path: detect_default_python(),
+            git_path: detect_default_git(),
             font_size: 14.0,
             tab_size: 4,
         }
     }
+}
+
+/// Fast pure-Rust detection of the default Python interpreter path (no subprocess).
+/// Scans `PATH` (skipping Windows Store alias stubs under `WindowsApps` when a real
+/// interpreter exists), then checks common Windows installation directories.
+pub fn detect_default_python() -> String {
+    let mut windows_apps_fallback: Option<PathBuf> = None;
+
+    if let Some(path_env) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_env) {
+            let candidate = dir.join("python.exe");
+            if candidate.is_file() {
+                if is_windows_apps_stub(&candidate) {
+                    if windows_apps_fallback.is_none() {
+                        windows_apps_fallback = Some(candidate);
+                    }
+                } else {
+                    return candidate.to_string_lossy().into_owned();
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let unix_cand = dir.join("python3");
+                if unix_cand.is_file() {
+                    return unix_cand.to_string_lossy().into_owned();
+                }
+            }
+        }
+    }
+
+    // Check common Windows Python install roots (`D:\python*`, `C:\Python*`, LocalAppData, Conda).
+    let mut scan_roots: Vec<(PathBuf, &str)> = vec![
+        (PathBuf::from(r"D:\"), "python"),
+        (PathBuf::from(r"C:\"), "python"),
+    ];
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        let trimmed = local_app.trim();
+        if !trimmed.is_empty() {
+            scan_roots.push((
+                PathBuf::from(trimmed).join("Programs").join("Python"),
+                "python",
+            ));
+        }
+    }
+
+    for (root, prefix) in scan_roots {
+        if let Some(found) = find_python_under_prefix_dir(&root, prefix) {
+            return found.to_string_lossy().into_owned();
+        }
+    }
+
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        let trimmed = profile.trim();
+        if !trimmed.is_empty() {
+            for rel in [r"anaconda3\python.exe", r"miniconda3\python.exe"] {
+                let candidate = PathBuf::from(trimmed).join(rel);
+                if candidate.is_file() {
+                    return candidate.to_string_lossy().into_owned();
+                }
+            }
+        }
+    }
+
+    if let Some(stub) = windows_apps_fallback {
+        return stub.to_string_lossy().into_owned();
+    }
+
+    "python".to_string()
+}
+
+/// Fast pure-Rust detection of the default `git` executable path (no subprocess).
+pub fn detect_default_git() -> String {
+    if let Some(path_env) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_env) {
+            let candidate = dir.join("git.exe");
+            if candidate.is_file() {
+                return candidate.to_string_lossy().into_owned();
+            }
+            #[cfg(not(windows))]
+            {
+                let unix_cand = dir.join("git");
+                if unix_cand.is_file() {
+                    return unix_cand.to_string_lossy().into_owned();
+                }
+            }
+        }
+    }
+
+    for known in [
+        r"C:\Program Files\Git\cmd\git.exe",
+        r"C:\Program Files (x86)\Git\cmd\git.exe",
+    ] {
+        let p = Path::new(known);
+        if p.is_file() {
+            return known.to_string();
+        }
+    }
+
+    "git".to_string()
+}
+
+fn is_windows_apps_stub(path: &Path) -> bool {
+    path.to_string_lossy()
+        .to_ascii_lowercase()
+        .contains("windowsapps")
+}
+
+fn find_python_under_prefix_dir(root: &Path, prefix_lower: &str) -> Option<PathBuf> {
+    let entries = fs::read_dir(root).ok()?;
+    let mut matches: Vec<PathBuf> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_lower = name.to_string_lossy().to_ascii_lowercase();
+        if name_lower.starts_with(prefix_lower) {
+            let candidate = entry.path().join("python.exe");
+            if candidate.is_file() && !is_windows_apps_stub(&candidate) {
+                matches.push(candidate);
+            }
+        }
+    }
+    // Prefer newest version directory lexicographically (e.g. Python312 > Python39).
+    matches.sort();
+    matches.pop()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,6 +275,8 @@ pub struct GitRepoSnapshot {
     pub branch: String,
     pub ahead: usize,
     pub behind: usize,
+    pub remote_name: String,
+    pub remote_url: String,
     pub entries: Vec<GitFileEntry>,
     pub recent_commits: Vec<GitCommitInfo>,
     pub stashes: Vec<GitStashEntry>,

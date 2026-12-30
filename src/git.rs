@@ -1,12 +1,12 @@
 use crate::types::{
-    GitCommitInfo, GitFileEntry, GitFileStatus, GitRepoSnapshot, GitStashEntry,
+    detect_default_git, GitCommitInfo, GitFileEntry, GitFileStatus, GitRepoSnapshot, GitStashEntry,
 };
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, OnceLock, RwLock};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -18,6 +18,40 @@ const MAX_UNTRACKED_PREVIEW_LINES: usize = 500;
 const MAX_UNTRACKED_PREVIEW_BYTES: u64 = 256 * 1024;
 const RECENT_COMMIT_LIMIT: usize = 20;
 
+static GIT_EXECUTABLE: OnceLock<RwLock<String>> = OnceLock::new();
+
+fn git_executable_lock() -> &'static RwLock<String> {
+    GIT_EXECUTABLE.get_or_init(|| RwLock::new(detect_default_git()))
+}
+
+/// Sets the `git` executable path used by all [`GitClient`] and [`GitWorker`] operations.
+/// Blank input resets to [`detect_default_git()`].
+#[allow(dead_code)]
+pub fn set_git_executable(path: impl Into<String>) {
+    let raw = path.into();
+    let trimmed = raw.trim();
+    let next = if trimmed.is_empty() {
+        detect_default_git()
+    } else {
+        trimmed.to_string()
+    };
+    if let Ok(mut guard) = git_executable_lock().write() {
+        *guard = next;
+    }
+}
+
+/// Returns the currently configured `git` executable path (falling back to [`detect_default_git()`]).
+#[allow(dead_code)]
+pub fn git_executable() -> String {
+    if let Ok(guard) = git_executable_lock().read() {
+        let trimmed = guard.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    detect_default_git()
+}
+
 #[derive(Debug)]
 struct GitCommandOutput {
     success: bool,
@@ -26,7 +60,7 @@ struct GitCommandOutput {
 }
 
 fn build_git_command(cwd: &Path) -> Command {
-    let mut cmd = Command::new("git");
+    let mut cmd = Command::new(git_executable());
     cmd.current_dir(cwd)
         .arg("-c")
         .arg("core.quotepath=false")
@@ -37,6 +71,7 @@ fn build_git_command(cwd: &Path) -> Command {
 }
 
 fn run_git(cwd: &Path, args: &[&str]) -> Result<GitCommandOutput, String> {
+    let exe = git_executable();
     let mut cmd = build_git_command(cwd);
     cmd.args(args);
 
@@ -47,9 +82,9 @@ fn run_git(cwd: &Path, args: &[&str]) -> Result<GitCommandOutput, String> {
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         }),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            Err("git executable not found in PATH".to_string())
+            Err(format!("未找到 Git 可执行文件：{exe}"))
         }
-        Err(err) => Err(format!("Failed to execute git: {err}")),
+        Err(err) => Err(format!("Failed to execute git ({exe}): {err}")),
     }
 }
 
@@ -147,6 +182,7 @@ impl GitClient {
             _ => Vec::new(),
         };
 
+        let (remote_name, remote_url) = Self::detect_remote(&root);
         let stashes = Self::list_stashes(&root);
 
         GitRepoSnapshot {
@@ -155,6 +191,8 @@ impl GitClient {
             branch,
             ahead,
             behind,
+            remote_name,
+            remote_url,
             entries,
             recent_commits,
             stashes,
@@ -449,6 +487,84 @@ impl GitClient {
         })
     }
 
+    /// Updates an existing remote URL (`git remote set-url`) or adds the remote (`git remote add`).
+    pub fn set_remote_url(
+        repo_root: &Path,
+        remote_name: &str,
+        new_url: &str,
+    ) -> Result<String, String> {
+        let url = new_url.trim();
+        if url.is_empty() {
+            return Err("远端地址不能为空。".to_string());
+        }
+
+        let remote = {
+            let trimmed = remote_name.trim();
+            if trimmed.is_empty() {
+                "origin"
+            } else {
+                trimmed
+            }
+        };
+
+        let exists = matches!(
+            run_git(repo_root, &["remote", "get-url", remote]),
+            Ok(out) if out.success
+        );
+
+        let (args, success_msg, err_fallback) = if exists {
+            (
+                ["remote", "set-url", remote, url],
+                format!("已更新远端 {remote} 地址"),
+                format!("更新远端 {remote} 地址失败"),
+            )
+        } else {
+            (
+                ["remote", "add", remote, url],
+                format!("已添加远端 {remote} 地址"),
+                format!("添加远端 {remote} 地址失败"),
+            )
+        };
+
+        let out = run_git(repo_root, &args)?;
+        if out.success {
+            Ok(success_msg)
+        } else {
+            Err(error_or_default(&out, &err_fallback))
+        }
+    }
+
+    fn detect_remote(repo_root: &Path) -> (String, String) {
+        if let Ok(out) = run_git(repo_root, &["remote", "get-url", "origin"]) {
+            if out.success {
+                let url = out.stdout.trim();
+                if !url.is_empty() {
+                    return ("origin".to_string(), url.to_string());
+                }
+            }
+        }
+
+        if let Ok(list_out) = run_git(repo_root, &["remote"]) {
+            if list_out.success {
+                if let Some(first_remote) = list_out
+                    .stdout
+                    .lines()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
+                {
+                    if let Ok(url_out) = run_git(repo_root, &["remote", "get-url", first_remote]) {
+                        if url_out.success {
+                            return (first_remote.to_string(), url_out.stdout.trim().to_string());
+                        }
+                    }
+                    return (first_remote.to_string(), String::new());
+                }
+            }
+        }
+
+        ("origin".to_string(), String::new())
+    }
+
     fn has_local_changes(repo_root: &Path) -> Result<bool, String> {
         let out = run_git(repo_root, &["status", "--porcelain=v1", "-uall"])?;
         if !out.success {
@@ -625,6 +741,12 @@ impl GitWorker {
     pub fn request_stash_drop(&self, repo_root: PathBuf, stash_ref: String) {
         self.spawn_mutating_action("stash_drop", repo_root, move |root| {
             GitClient::stash_drop(root, &stash_ref)
+        });
+    }
+
+    pub fn request_set_remote_url(&self, repo_root: PathBuf, remote_name: String, new_url: String) {
+        self.spawn_mutating_action("set_remote_url", repo_root, move |root| {
+            GitClient::set_remote_url(root, &remote_name, &new_url)
         });
     }
 
@@ -1502,5 +1624,40 @@ mod tests {
             "stash must be preserved on pop conflict"
         );
         assert!(remaining_stashes[0].message.contains("litepy-autostash"));
+    }
+
+    #[test]
+    fn test_set_remote_url_add_and_update() {
+        let resolved_git = git_executable();
+        assert!(!resolved_git.trim().is_empty());
+
+        let dir = TempDirGuard::new("remote_url");
+        let repo = dir.path();
+        assert!(run_git(repo, &["init"]).unwrap().success);
+
+        // Fresh repo with no remote configured
+        let snap0 = GitClient::snapshot(repo);
+        assert!(snap0.is_repo);
+        assert_eq!(snap0.remote_name, "origin");
+        assert!(snap0.remote_url.is_empty());
+
+        // Reject empty remote URL cleanly
+        assert!(GitClient::set_remote_url(repo, "origin", "   ").is_err());
+
+        // Add origin remote when missing
+        let add_msg = GitClient::set_remote_url(repo, "origin", "https://example.com/a.git")
+            .expect("adding origin should succeed");
+        assert!(add_msg.contains("已添加远端 origin 地址"));
+        let snap1 = GitClient::snapshot(repo);
+        assert_eq!(snap1.remote_name, "origin");
+        assert_eq!(snap1.remote_url, "https://example.com/a.git");
+
+        // Update existing origin remote URL
+        let upd_msg = GitClient::set_remote_url(repo, "origin", "git@example.com:b.git")
+            .expect("updating origin should succeed");
+        assert!(upd_msg.contains("已更新远端 origin 地址"));
+        let snap2 = GitClient::snapshot(repo);
+        assert_eq!(snap2.remote_name, "origin");
+        assert_eq!(snap2.remote_url, "git@example.com:b.git");
     }
 }

@@ -15,6 +15,7 @@ pub enum GitPanelAction {
     StashSave,
     StashPop(Option<String>),
     StashDrop(String),
+    SetRemoteUrl { remote_name: String, url: String },
     Commit(String),
     StageAll,
     StageFile(String),
@@ -29,6 +30,8 @@ pub struct GitPanelState {
     pub busy: bool,
     pub busy_label: String,
     pub status_banner: Option<(String, bool)>,
+    pub editing_remote: bool,
+    pub remote_url_input: String,
 }
 
 pub fn show(
@@ -341,7 +344,222 @@ pub fn show(
         });
     }
 
-    ui.add_space(8.0);
+    ui.add_space(7.0);
+
+    // Compact Remote URL pill/row + inline editor card
+    {
+        let remote_name = if snapshot.remote_name.trim().is_empty() {
+            "origin"
+        } else {
+            snapshot.remote_name.as_str()
+        };
+        let has_remote = !snapshot.remote_url.trim().is_empty();
+
+        if !state.editing_remote {
+            let row_w = ui.available_width();
+            let (row_r, _) = ui.allocate_exact_size(Vec2::new(row_w, 24.0), Sense::hover());
+            ui.painter()
+                .rect_filled(row_r, Rounding::same(8.0), pal.bg_rail);
+            ui.painter().rect_stroke(
+                row_r,
+                Rounding::same(8.0),
+                Stroke::new(1.0_f32, pal.border),
+            );
+
+            // Left: remote name badge (`origin`)
+            let rn_g = ui.fonts(|f| {
+                f.layout_no_wrap(remote_name.to_string(), FontId::monospace(10.0), pal.cyan)
+            });
+            let rn_w = (rn_g.size().x + 10.0).ceil();
+            let rn_r = Rect::from_center_size(
+                Pos2::new(row_r.left() + 4.0 + rn_w * 0.5, row_r.center().y),
+                Vec2::new(rn_w, 17.0),
+            );
+            ui.painter()
+                .rect_filled(rn_r, Rounding::same(5.5), pal.cyan_soft);
+            theme::paint_galley_centered(ui.painter(), rn_r.center(), rn_g, pal.cyan);
+
+            // Right: `修改地址` pill button
+            let edit_w = 54.0;
+            let edit_r = Rect::from_center_size(
+                Pos2::new(row_r.right() - 4.0 - edit_w * 0.5, row_r.center().y),
+                Vec2::new(edit_w, 18.0),
+            );
+            let edit_resp = ui.interact(edit_r, ui.id().with("git_edit_remote_btn"), Sense::click());
+            ui.painter().rect_filled(
+                edit_r,
+                Rounding::same(6.0),
+                if edit_resp.hovered() {
+                    pal.accent
+                } else {
+                    pal.accent_soft
+                },
+            );
+            let edit_fg = if edit_resp.hovered() {
+                Color32::WHITE
+            } else {
+                pal.accent
+            };
+            let edit_g = ui.fonts(|f| {
+                f.layout_no_wrap("修改地址".to_string(), FontId::proportional(10.0), edit_fg)
+            });
+            theme::paint_galley_centered(ui.painter(), edit_r.center(), edit_g, edit_fg);
+
+            // Middle: truncated remote URL
+            let url_x = rn_r.right() + 6.0;
+            let url_max_w = (edit_r.left() - 6.0 - url_x).max(20.0);
+            let url_display = if has_remote {
+                snapshot.remote_url.clone()
+            } else {
+                "未设置远端地址".to_string()
+            };
+            let url_color = if has_remote {
+                pal.text_secondary
+            } else {
+                pal.text_muted
+            };
+            let url_g =
+                ui.fonts(|f| f.layout_no_wrap(url_display, FontId::monospace(10.0), url_color));
+            let clip = Rect::from_min_max(
+                Pos2::new(url_x, row_r.top()),
+                Pos2::new(url_x + url_max_w, row_r.bottom()),
+            );
+            theme::paint_galley_left_centered(
+                &ui.painter().with_clip_rect(clip),
+                url_x,
+                row_r.center().y,
+                url_g,
+                url_color,
+            );
+
+            if edit_resp
+                .on_hover_text(if has_remote {
+                    format!("当前远端: {}\n点击修改仓库远端地址", snapshot.remote_url)
+                } else {
+                    "点击为当前仓库配置 origin 远端地址".to_string()
+                })
+                .clicked()
+            {
+                state.remote_url_input = snapshot.remote_url.clone();
+                state.editing_remote = true;
+            }
+        } else {
+            // Inline Q-style Remote URL Editor Card
+            egui::Frame::none()
+                .fill(pal.bg_rail)
+                .stroke(Stroke::new(1.2_f32, pal.accent.gamma_multiply(0.45)))
+                .rounding(Rounding::same(11.0))
+                .inner_margin(Margin::same(8.0))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new(format!("远端地址 ({})", remote_name))
+                            .size(11.0)
+                            .strong()
+                            .color(pal.accent),
+                    );
+                    ui.add_space(4.0);
+                    let edit_resp = egui::Frame::none()
+                        .fill(pal.bg_editor)
+                        .stroke(Stroke::new(1.0_f32, pal.border_strong))
+                        .rounding(Rounding::same(8.0))
+                        .inner_margin(Margin::symmetric(7.0, 4.0))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut state.remote_url_input)
+                                    .frame(false)
+                                    .font(egui::TextStyle::Monospace)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text(
+                                        RichText::new("https://github.com/user/repo.git 或 git@...")
+                                            .size(11.0)
+                                            .color(pal.text_muted),
+                                    ),
+                            )
+                        })
+                        .inner;
+
+                    ui.add_space(6.0);
+                    let can_save = !state.busy && !state.remote_url_input.trim().is_empty();
+                    let enter_save = can_save
+                        && edit_resp.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
+
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let avail = ui.available_width();
+                        let cancel_w = 54.0;
+                        let save_w = (avail - cancel_w - 6.0).max(70.0);
+
+                        let (sr, s_resp) = ui.allocate_exact_size(
+                            Vec2::new(save_w, 25.0),
+                            if can_save {
+                                Sense::click()
+                            } else {
+                                Sense::hover()
+                            },
+                        );
+                        let (s_bg, s_fg) = if can_save {
+                            (
+                                if s_resp.hovered() {
+                                    pal.accent.gamma_multiply(0.92)
+                                } else {
+                                    pal.accent
+                                },
+                                Color32::WHITE,
+                            )
+                        } else {
+                            (pal.bg_hover, pal.text_muted)
+                        };
+                        ui.painter()
+                            .rect_filled(sr, Rounding::same(8.0), s_bg);
+                        let sg = ui.fonts(|f| {
+                            f.layout_no_wrap("保存地址".to_string(), FontId::proportional(11.0), s_fg)
+                        });
+                        theme::paint_galley_centered(ui.painter(), sr.center(), sg, s_fg);
+
+                        let (cr, c_resp) =
+                            ui.allocate_exact_size(Vec2::new(cancel_w, 25.0), Sense::click());
+                        ui.painter().rect_filled(
+                            cr,
+                            Rounding::same(8.0),
+                            if c_resp.hovered() {
+                                pal.bg_hover
+                            } else {
+                                pal.bg_surface
+                            },
+                        );
+                        let cg = ui.fonts(|f| {
+                            f.layout_no_wrap(
+                                "取消".to_string(),
+                                FontId::proportional(11.0),
+                                pal.text_secondary,
+                            )
+                        });
+                        theme::paint_galley_centered(
+                            ui.painter(),
+                            cr.center(),
+                            cg,
+                            pal.text_secondary,
+                        );
+
+                        if (can_save && s_resp.clicked()) || enter_save {
+                            action = Some(GitPanelAction::SetRemoteUrl {
+                                remote_name: remote_name.to_string(),
+                                url: state.remote_url_input.trim().to_string(),
+                            });
+                            state.editing_remote = false;
+                        } else if c_resp.clicked()
+                            || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                        {
+                            state.editing_remote = false;
+                        }
+                    });
+                });
+        }
+    }
+
+    ui.add_space(7.0);
 
     let staged_entries: Vec<&GitFileEntry> = snapshot
         .entries

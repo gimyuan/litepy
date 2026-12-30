@@ -4,7 +4,7 @@ use eframe::egui::{
 };
 use std::path::Path;
 
-use crate::types::{AppSettings, OpenFolderBehavior};
+use crate::types::{detect_default_git, detect_default_python, AppSettings, OpenFolderBehavior};
 use crate::ui::icons::{self, Icon, MascotMood};
 use crate::ui::theme::{self, ThemeKind, ThemePalette};
 
@@ -150,10 +150,10 @@ pub fn show(
                     spread: 0.0,
                     color: Color32::from_black_alpha(if pal.is_dark { 145 } else { 52 }),
                 })
-                .inner_margin(Margin::symmetric(16.0, 14.0))
+                .inner_margin(Margin::symmetric(16.0, 12.0))
                 .show(ui, |ui| {
                     ui.set_width(modal_w - 32.0);
-                    ui.spacing_mut().item_spacing.y = 9.0;
+                    ui.spacing_mut().item_spacing.y = 7.5;
 
                     // Custom Q-Style Header
                     ui.horizontal(|ui| {
@@ -353,29 +353,47 @@ pub fn show(
                         });
                     });
 
-                    // Section Card 3: Python 运行与调试
+                    // Section Card 3: 运行与工具环境 (Python + Git 可执行文件)
                     section_card(pal).show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        section_title(ui, "Python 运行与调试", "用于运行脚本和连接 debugpy 调试器", pal);
-                        ui.add_space(6.0);
+                        section_title(ui, "运行与工具环境", "Python 解释器与 Git 可执行文件", pal);
+                        ui.add_space(5.0);
 
                         let row_w = ui.available_width();
-                        let btn_w = 80.0;
-                        let gap = 8.0;
-                        let input_w = (row_w - btn_w - gap).max(160.0);
+                        let pick_w = 66.0;
+                        let reset_w = 46.0;
+                        let gap = 6.0;
+                        let label_w = 54.0;
+                        let input_w = (row_w - label_w - pick_w - reset_w - gap * 3.0).max(120.0);
 
+                        // Row 1: Python 解释器
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = gap;
+                            let (lr, _) =
+                                ui.allocate_exact_size(Vec2::new(label_w, 30.0), Sense::hover());
+                            let lg = ui.fonts(|f| {
+                                f.layout_no_wrap(
+                                    "Python".to_string(),
+                                    FontId::proportional(12.0),
+                                    pal.text_primary,
+                                )
+                            });
+                            theme::paint_galley_left_centered(
+                                ui.painter(),
+                                lr.left(),
+                                lr.center().y,
+                                lg,
+                                pal.text_primary,
+                            );
 
-                            // Fixed 34px-tall rounded input box
                             egui::Frame::none()
                                 .fill(pal.bg_editor)
                                 .stroke(Stroke::new(1.2_f32, pal.border_strong))
-                                .rounding(Rounding::same(10.0))
-                                .inner_margin(Margin::symmetric(10.0, 0.0))
+                                .rounding(Rounding::same(9.0))
+                                .inner_margin(Margin::symmetric(8.0, 0.0))
                                 .show(ui, |ui| {
-                                    ui.set_width(input_w - 22.0);
-                                    ui.set_height(32.0);
+                                    ui.set_width(input_w - 18.0);
+                                    ui.set_height(28.0);
                                     ui.horizontal_centered(|ui| {
                                         ui.add(
                                             egui::TextEdit::singleline(&mut settings.python_path)
@@ -383,19 +401,19 @@ pub fn show(
                                                 .font(egui::TextStyle::Monospace)
                                                 .desired_width(f32::INFINITY)
                                                 .hint_text(
-                                                    RichText::new("python 或 python.exe 完整路径")
+                                                    RichText::new("python.exe 完整路径")
                                                         .color(pal.text_muted),
                                                 ),
                                         );
                                     });
                                 });
 
-                            // Matching 34px-tall accent-tinted browse pill button
+                            // [📁 选择] button (30px tall)
                             let (br, b_resp) =
-                                ui.allocate_exact_size(Vec2::new(btn_w, 34.0), Sense::click());
+                                ui.allocate_exact_size(Vec2::new(pick_w, 30.0), Sense::click());
                             ui.painter().rect_filled(
                                 br,
-                                Rounding::same(10.0),
+                                Rounding::same(9.0),
                                 if b_resp.hovered() {
                                     pal.bg_hover
                                 } else {
@@ -404,19 +422,26 @@ pub fn show(
                             );
                             ui.painter().rect_stroke(
                                 br,
-                                Rounding::same(10.0),
-                                Stroke::new(1.2_f32, pal.accent.gamma_multiply(0.45)),
+                                Rounding::same(9.0),
+                                Stroke::new(1.1_f32, pal.accent.gamma_multiply(0.45)),
                             );
                             let f_icon = Rect::from_center_size(
-                                Pos2::new(br.left() + 20.0, br.center().y),
-                                Vec2::splat(13.5),
+                                Pos2::new(br.left() + 16.0, br.center().y),
+                                Vec2::splat(12.5),
                             );
                             icons::paint_icon(ui.painter(), f_icon, Icon::FolderOpen, pal.folder);
-                            ui.painter().text(
-                                Pos2::new(br.left() + 33.0, br.center().y),
-                                Align2::LEFT_CENTER,
-                                "选择",
-                                FontId::proportional(12.0),
+                            let pg = ui.fonts(|f| {
+                                f.layout_no_wrap(
+                                    "选择".to_string(),
+                                    FontId::proportional(11.5),
+                                    pal.accent,
+                                )
+                            });
+                            theme::paint_galley_left_centered(
+                                ui.painter(),
+                                br.left() + 27.0,
+                                br.center().y,
+                                pg,
                                 pal.accent,
                             );
                             if b_resp.on_hover_text("浏览选择 python.exe").clicked() {
@@ -426,6 +451,162 @@ pub fn show(
                                 {
                                     settings.python_path = exe.display().to_string();
                                 }
+                            }
+
+                            // [默认] reset pill
+                            let (rr, r_resp) =
+                                ui.allocate_exact_size(Vec2::new(reset_w, 30.0), Sense::click());
+                            ui.painter().rect_filled(
+                                rr,
+                                Rounding::same(9.0),
+                                if r_resp.hovered() {
+                                    pal.bg_hover
+                                } else {
+                                    pal.bg_surface
+                                },
+                            );
+                            ui.painter().rect_stroke(
+                                rr,
+                                Rounding::same(9.0),
+                                Stroke::new(1.0_f32, pal.border_strong),
+                            );
+                            let rg = ui.fonts(|f| {
+                                f.layout_no_wrap(
+                                    "默认".to_string(),
+                                    FontId::proportional(11.0),
+                                    pal.text_secondary,
+                                )
+                            });
+                            theme::paint_galley_centered(
+                                ui.painter(),
+                                rr.center(),
+                                rg,
+                                pal.text_secondary,
+                            );
+                            if r_resp.on_hover_text("恢复自动检测的默认 Python 路径").clicked() {
+                                settings.python_path = detect_default_python();
+                            }
+                        });
+
+                        ui.add_space(6.0);
+
+                        // Row 2: Git 可执行文件
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            let (lr, _) =
+                                ui.allocate_exact_size(Vec2::new(label_w, 30.0), Sense::hover());
+                            let lg = ui.fonts(|f| {
+                                f.layout_no_wrap(
+                                    "Git 路径".to_string(),
+                                    FontId::proportional(12.0),
+                                    pal.text_primary,
+                                )
+                            });
+                            theme::paint_galley_left_centered(
+                                ui.painter(),
+                                lr.left(),
+                                lr.center().y,
+                                lg,
+                                pal.text_primary,
+                            );
+
+                            egui::Frame::none()
+                                .fill(pal.bg_editor)
+                                .stroke(Stroke::new(1.2_f32, pal.border_strong))
+                                .rounding(Rounding::same(9.0))
+                                .inner_margin(Margin::symmetric(8.0, 0.0))
+                                .show(ui, |ui| {
+                                    ui.set_width(input_w - 18.0);
+                                    ui.set_height(28.0);
+                                    ui.horizontal_centered(|ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut settings.git_path)
+                                                .frame(false)
+                                                .font(egui::TextStyle::Monospace)
+                                                .desired_width(f32::INFINITY)
+                                                .hint_text(
+                                                    RichText::new("git.exe 完整路径")
+                                                        .color(pal.text_muted),
+                                                ),
+                                        );
+                                    });
+                                });
+
+                            let (br, b_resp) =
+                                ui.allocate_exact_size(Vec2::new(pick_w, 30.0), Sense::click());
+                            ui.painter().rect_filled(
+                                br,
+                                Rounding::same(9.0),
+                                if b_resp.hovered() {
+                                    pal.bg_hover
+                                } else {
+                                    pal.secondary_soft
+                                },
+                            );
+                            ui.painter().rect_stroke(
+                                br,
+                                Rounding::same(9.0),
+                                Stroke::new(1.1_f32, pal.secondary.gamma_multiply(0.45)),
+                            );
+                            let f_icon = Rect::from_center_size(
+                                Pos2::new(br.left() + 16.0, br.center().y),
+                                Vec2::splat(12.5),
+                            );
+                            icons::paint_icon(ui.painter(), f_icon, Icon::FolderOpen, pal.folder);
+                            let pg = ui.fonts(|f| {
+                                f.layout_no_wrap(
+                                    "选择".to_string(),
+                                    FontId::proportional(11.5),
+                                    pal.secondary,
+                                )
+                            });
+                            theme::paint_galley_left_centered(
+                                ui.painter(),
+                                br.left() + 27.0,
+                                br.center().y,
+                                pg,
+                                pal.secondary,
+                            );
+                            if b_resp.on_hover_text("浏览选择 git.exe").clicked() {
+                                if let Some(exe) = rfd::FileDialog::new()
+                                    .add_filter("Git", &["exe"])
+                                    .pick_file()
+                                {
+                                    settings.git_path = exe.display().to_string();
+                                }
+                            }
+
+                            let (rr, r_resp) =
+                                ui.allocate_exact_size(Vec2::new(reset_w, 30.0), Sense::click());
+                            ui.painter().rect_filled(
+                                rr,
+                                Rounding::same(9.0),
+                                if r_resp.hovered() {
+                                    pal.bg_hover
+                                } else {
+                                    pal.bg_surface
+                                },
+                            );
+                            ui.painter().rect_stroke(
+                                rr,
+                                Rounding::same(9.0),
+                                Stroke::new(1.0_f32, pal.border_strong),
+                            );
+                            let rg = ui.fonts(|f| {
+                                f.layout_no_wrap(
+                                    "默认".to_string(),
+                                    FontId::proportional(11.0),
+                                    pal.text_secondary,
+                                )
+                            });
+                            theme::paint_galley_centered(
+                                ui.painter(),
+                                rr.center(),
+                                rg,
+                                pal.text_secondary,
+                            );
+                            if r_resp.on_hover_text("恢复自动检测的默认 Git 路径").clicked() {
+                                settings.git_path = detect_default_git();
                             }
                         });
 
@@ -959,7 +1140,7 @@ fn section_card(pal: &ThemePalette) -> egui::Frame {
         .fill(pal.bg_rail)
         .stroke(Stroke::new(1.0_f32, pal.border))
         .rounding(Rounding::same(13.0))
-        .inner_margin(Margin::symmetric(12.0, 9.0))
+        .inner_margin(Margin::symmetric(12.0, 7.5))
 }
 
 fn section_title(ui: &mut egui::Ui, title: &str, subtitle: &str, pal: &ThemePalette) {

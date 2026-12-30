@@ -13,12 +13,19 @@ use crate::ui::theme::{self, ThemePalette};
 pub enum DebugPanelTab {
     #[default]
     Console,
+    Terminal,
     VariablesAndStack,
     Breakpoints,
 }
 
 #[derive(Debug, Clone)]
 pub struct ConsoleLine {
+    pub category: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct TerminalLine {
     pub category: String,
     pub text: String,
 }
@@ -31,6 +38,10 @@ pub enum DebugPanelAction {
     JumpToLocation { file: PathBuf, line: usize },
     RemoveBreakpoint { file: PathBuf, line: usize },
     ClearConsole,
+    RunTerminalCommand(String),
+    ClearTerminal,
+    RestartTerminal,
+    SwitchToTerminal,
     ClosePanel,
 }
 
@@ -39,6 +50,12 @@ pub struct DebugPanelState {
     pub active_tab: DebugPanelTab,
     pub console_lines: Vec<ConsoleLine>,
     pub eval_input: String,
+    pub terminal_lines: Vec<TerminalLine>,
+    pub terminal_input: String,
+    pub terminal_history: Vec<String>,
+    pub terminal_history_idx: Option<usize>,
+    pub terminal_cwd_display: String,
+    pub focus_terminal_next_frame: bool,
     pub stack_frames: Vec<StackFrameInfo>,
     pub selected_frame_id: Option<i64>,
     pub scopes_by_frame: HashMap<i64, Vec<ScopeInfo>>,
@@ -53,6 +70,12 @@ impl Default for DebugPanelState {
             active_tab: DebugPanelTab::Console,
             console_lines: Vec::new(),
             eval_input: String::new(),
+            terminal_lines: Vec::new(),
+            terminal_input: String::new(),
+            terminal_history: Vec::new(),
+            terminal_history_idx: None,
+            terminal_cwd_display: String::new(),
+            focus_terminal_next_frame: false,
             stack_frames: Vec::new(),
             selected_frame_id: None,
             scopes_by_frame: HashMap::new(),
@@ -75,6 +98,26 @@ impl DebugPanelState {
         }
     }
 
+    pub fn push_terminal(&mut self, category: impl Into<String>, text: impl Into<String>) {
+        let cat = category.into();
+        let raw = text.into();
+        for piece in raw.split('\n') {
+            let clean = piece.trim_end_matches('\r');
+            if clean.is_empty() && raw.ends_with('\n') && piece.is_empty() {
+                continue;
+            }
+            self.terminal_lines.push(TerminalLine {
+                category: cat.clone(),
+                text: clean.to_string(),
+            });
+        }
+        const MAX_LINES: usize = 2000;
+        if self.terminal_lines.len() > MAX_LINES {
+            let overflow = self.terminal_lines.len() - MAX_LINES;
+            self.terminal_lines.drain(0..overflow);
+        }
+    }
+
     pub fn clear_runtime_inspection(&mut self) {
         self.stack_frames.clear();
         self.selected_frame_id = None;
@@ -92,8 +135,11 @@ pub fn show(
     pal: &ThemePalette,
 ) -> Vec<DebugPanelAction> {
     let mut actions = Vec::new();
+    let prev_tab = state.active_tab;
 
-    // Soft top hairline + subtle centered Q-style drag handle pill
+    // Zero vertical spacing at panel level so TopBottomPanel NEVER creeps upward!
+    ui.spacing_mut().item_spacing.y = 0.0;
+
     let top_rect = ui.max_rect();
     ui.painter().line_segment(
         [top_rect.left_top(), top_rect.right_top()],
@@ -106,7 +152,7 @@ pub fn show(
     ui.painter()
         .rect_filled(handle, Rounding::same(2.0), pal.border_strong);
 
-    // Cozy pill-tab Header Bar
+    // Fixed-height cozy pill-tab Header Bar (43px total)
     egui::Frame::none()
         .fill(pal.bg_panel)
         .inner_margin(Margin {
@@ -116,8 +162,8 @@ pub fn show(
             bottom: 4.0,
         })
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                // Soft capsule container for the 3 pill tabs
+            ui.set_height(30.0);
+            ui.horizontal_centered(|ui| {
                 egui::Frame::none()
                     .fill(pal.bg_rail)
                     .rounding(Rounding::same(12.0))
@@ -129,11 +175,22 @@ pub fn show(
                                 ui,
                                 &mut state.active_tab,
                                 DebugPanelTab::Console,
-                                Some(Icon::Terminal),
+                                Some(Icon::Bug),
                                 "调试控制台",
                                 Some(state.console_lines.len()).filter(|&n| n > 0),
                                 pal.accent,
                                 pal.accent_soft,
+                                pal,
+                            );
+                            pill_tab(
+                                ui,
+                                &mut state.active_tab,
+                                DebugPanelTab::Terminal,
+                                Some(Icon::Terminal),
+                                "终端",
+                                None,
+                                pal.cyan,
+                                pal.cyan_soft,
                                 pal,
                             );
                             pill_tab(
@@ -160,6 +217,31 @@ pub fn show(
                             );
                         });
                     });
+
+                // Show active terminal working directory pill when on Terminal tab
+                if state.active_tab == DebugPanelTab::Terminal
+                    && !state.terminal_cwd_display.is_empty()
+                {
+                    ui.add_space(6.0);
+                    let cwd_g = ui.fonts(|f| {
+                        f.layout_no_wrap(
+                            state.terminal_cwd_display.clone(),
+                            FontId::monospace(10.5),
+                            pal.text_muted,
+                        )
+                    });
+                    let max_cwd_w = (ui.available_width() - 96.0).clamp(60.0, 320.0);
+                    let draw_w = cwd_g.size().x.min(max_cwd_w);
+                    let (cr, _) =
+                        ui.allocate_exact_size(Vec2::new(draw_w, 22.0), Sense::hover());
+                    theme::paint_galley_left_centered(
+                        &ui.painter().with_clip_rect(cr),
+                        cr.left(),
+                        cr.center().y,
+                        cwd_g,
+                        pal.text_muted,
+                    );
+                }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
@@ -190,11 +272,45 @@ pub fn show(
                     {
                         actions.push(DebugPanelAction::ClearConsole);
                     }
+                    if state.active_tab == DebugPanelTab::Terminal {
+                        if icons::icon_button(
+                            ui,
+                            Vec2::splat(24.0),
+                            Icon::Trash,
+                            "清空终端",
+                            false,
+                            pal.text_muted,
+                            pal,
+                        )
+                        .clicked()
+                        {
+                            actions.push(DebugPanelAction::ClearTerminal);
+                        }
+                        if icons::icon_button(
+                            ui,
+                            Vec2::splat(24.0),
+                            Icon::Refresh,
+                            "重启终端",
+                            false,
+                            pal.text_muted,
+                            pal,
+                        )
+                        .clicked()
+                        {
+                            actions.push(DebugPanelAction::RestartTerminal);
+                        }
+                    }
                 });
             });
         });
 
-    // Body with comfortable margins
+    if prev_tab != DebugPanelTab::Terminal && state.active_tab == DebugPanelTab::Terminal {
+        state.focus_terminal_next_frame = true;
+        actions.push(DebugPanelAction::SwitchToTerminal);
+    }
+
+    // Strictly height-bounded body frame (0px vertical creep guaranteed!)
+    let body_outer_h = ui.available_height().max(96.0);
     egui::Frame::none()
         .fill(pal.bg_panel)
         .inner_margin(Margin {
@@ -203,12 +319,23 @@ pub fn show(
             top: 2.0,
             bottom: 8.0,
         })
-        .show(ui, |ui| match state.active_tab {
-            DebugPanelTab::Console => show_console(ui, state, debug_state, pal, &mut actions),
-            DebugPanelTab::VariablesAndStack => {
-                show_variables_and_stack(ui, state, debug_state, pal, &mut actions)
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let body_h = (body_outer_h - 10.0).max(86.0);
+            ui.set_min_height(body_h);
+            ui.set_max_height(body_h);
+            match state.active_tab {
+                DebugPanelTab::Console => {
+                    show_console(ui, state, debug_state, body_h, pal, &mut actions)
+                }
+                DebugPanelTab::Terminal => show_terminal(ui, state, body_h, pal, &mut actions),
+                DebugPanelTab::VariablesAndStack => {
+                    show_variables_and_stack(ui, state, debug_state, body_h, pal, &mut actions)
+                }
+                DebugPanelTab::Breakpoints => {
+                    show_breakpoints(ui, breakpoints, body_h, pal, &mut actions)
+                }
             }
-            DebugPanelTab::Breakpoints => show_breakpoints(ui, breakpoints, pal, &mut actions),
         });
 
     actions
@@ -237,7 +364,7 @@ fn pill_tab(
         pal.text_secondary
     };
     let galley = ui.fonts(|f| f.layout_no_wrap(text, FontId::proportional(11.5), fg));
-    let w = galley.size().x + 32.0;
+    let w = (galley.size().x + 32.0).ceil();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 24.0), Sense::click());
 
     if is_active {
@@ -297,19 +424,23 @@ fn show_console(
     ui: &mut egui::Ui,
     state: &mut DebugPanelState,
     debug_state: &DebugState,
+    body_h: f32,
     pal: &ThemePalette,
     actions: &mut Vec<DebugPanelAction>,
 ) {
-    let input_bar_h = 34.0;
-    let card_h = (ui.available_height() - input_bar_h - 6.0).max(46.0);
+    // Strictly partition body_h: card_outer_h + gap (6) + input_total_h (32) + safety (2) <= body_h
+    let input_total_h = 32.0;
+    let gap = 6.0;
+    let card_outer_h = (body_h - input_total_h - gap - 2.0).max(46.0);
+    // inner_card_frame vertical overhead = top margin 8 + bottom margin 8 + stroke 2 = 18
+    let card_inner_h = (card_outer_h - 18.0).max(28.0);
 
-    // Framed inner console card
     inner_card_frame(pal).show(ui, |ui| {
-        ui.set_min_size(Vec2::new(ui.available_width(), (card_h - 16.0).max(32.0)));
+        ui.set_height(card_inner_h);
+        ui.set_width(ui.available_width());
         if state.console_lines.is_empty() {
-            let inner_h = (card_h - 16.0).max(36.0);
             let (area_r, _) =
-                ui.allocate_exact_size(Vec2::new(ui.available_width(), inner_h), Sense::hover());
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), card_inner_h), Sense::hover());
             let cy = area_r.center().y;
             let pre_g = ui.fonts(|f| {
                 f.layout_no_wrap("按下".to_string(), FontId::proportional(12.0), pal.text_muted)
@@ -324,19 +455,21 @@ fn show_console(
             let icon_w = 15.0;
             let key_w = 28.0;
             let key_h = 20.0;
-            let gap = 7.0;
-            let total_w = icon_w + gap + pre_g.size().x + gap + key_w + gap + post_g.size().x;
+            let g = 7.0;
+            let total_w = icon_w + g + pre_g.size().x + g + key_w + g + post_g.size().x;
             let mut x = (area_r.center().x - total_w * 0.5).max(area_r.left());
 
-            let icon_r = Rect::from_center_size(Pos2::new(x + icon_w * 0.5, cy), Vec2::splat(icon_w));
-            icons::paint_icon(ui.painter(), icon_r, Icon::Terminal, pal.accent);
-            x += icon_w + gap;
+            let icon_r =
+                Rect::from_center_size(Pos2::new(x + icon_w * 0.5, cy), Vec2::splat(icon_w));
+            icons::paint_icon(ui.painter(), icon_r, Icon::Bug, pal.accent);
+            x += icon_w + g;
 
             let pre_w = pre_g.size().x;
             theme::paint_galley_left_centered(ui.painter(), x, cy, pre_g, pal.text_muted);
-            x += pre_w + gap;
+            x += pre_w + g;
 
-            let key_r = Rect::from_center_size(Pos2::new(x + key_w * 0.5, cy), Vec2::new(key_w, key_h));
+            let key_r =
+                Rect::from_center_size(Pos2::new(x + key_w * 0.5, cy), Vec2::new(key_w, key_h));
             ui.painter()
                 .rect_filled(key_r, Rounding::same(6.0), pal.accent_soft);
             ui.painter().rect_stroke(
@@ -348,16 +481,18 @@ fn show_console(
                 f.layout_no_wrap("F5".to_string(), FontId::proportional(11.0), pal.accent)
             });
             theme::paint_galley_centered(ui.painter(), key_r.center(), f5_g, pal.accent);
-            x += key_w + gap;
+            x += key_w + g;
 
             theme::paint_galley_left_centered(ui.painter(), x, cy, post_g, pal.text_muted);
         } else {
             ScrollArea::vertical()
                 .id_salt("debug_console_scroll")
-                .max_height((card_h - 16.0).max(32.0))
+                .max_height(card_inner_h)
+                .min_scrolled_height(card_inner_h)
                 .stick_to_bottom(true)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
                     for line in &state.console_lines {
                         let color = match line.category.as_str() {
                             "stderr" | "error" => pal.danger,
@@ -377,9 +512,8 @@ fn show_console(
         }
     });
 
-    ui.add_space(6.0);
+    ui.add_space(gap);
 
-    // Sleek, cozy pastel-tinted REPL bar
     let is_paused = matches!(debug_state, DebugState::Paused { .. });
     let bar_fill = if is_paused {
         pal.bg_surface
@@ -392,6 +526,7 @@ fn show_console(
         Stroke::new(1.0_f32, pal.border)
     };
 
+    // Total height = 22 inner + 4*2 margin + 2 stroke = 32px exact!
     egui::Frame::none()
         .fill(bar_fill)
         .stroke(bar_stroke)
@@ -402,7 +537,6 @@ fn show_console(
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 7.0;
 
-                // Cute >>> prompt pill (direct-painted & optically centered)
                 let prompt_fg = if is_paused {
                     pal.accent
                 } else {
@@ -428,9 +562,7 @@ fn show_console(
                 } else {
                     "在断点处暂停后可在此求值…"
                 };
-                let hint = RichText::new(hint_str)
-                    .size(12.0)
-                    .color(pal.text_muted);
+                let hint = RichText::new(hint_str).size(12.0).color(pal.text_muted);
 
                 let edit_w = (ui.available_width() - 62.0).max(80.0);
                 let resp = ui.add(
@@ -442,7 +574,6 @@ fn show_console(
                         .interactive(is_paused),
                 );
 
-                // Compact pastel pill `求值` button (direct painted, never washed-out gray!)
                 let can_eval = is_paused && !state.eval_input.trim().is_empty();
                 let (btn_r, btn_resp) = ui.allocate_exact_size(
                     Vec2::new(50.0, 22.0),
@@ -488,17 +619,189 @@ fn show_console(
         });
 }
 
+fn show_terminal(
+    ui: &mut egui::Ui,
+    state: &mut DebugPanelState,
+    body_h: f32,
+    pal: &ThemePalette,
+    actions: &mut Vec<DebugPanelAction>,
+) {
+    let input_total_h = 32.0;
+    let gap = 6.0;
+    let card_outer_h = (body_h - input_total_h - gap - 2.0).max(46.0);
+    let card_inner_h = (card_outer_h - 18.0).max(28.0);
+
+    inner_card_frame(pal).show(ui, |ui| {
+        ui.set_height(card_inner_h);
+        ui.set_width(ui.available_width());
+        if state.terminal_lines.is_empty() {
+            let (area_r, _) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), card_inner_h), Sense::hover());
+            let cy = area_r.center().y;
+            let text_g = ui.fonts(|f| {
+                f.layout_no_wrap(
+                    "内置 PowerShell 终端 · 输入命令（如 pip list、git status、pytest）按 Enter 执行"
+                        .to_string(),
+                    FontId::proportional(12.0),
+                    pal.text_muted,
+                )
+            });
+            let icon_w = 15.0;
+            let g = 7.0;
+            let total_w = icon_w + g + text_g.size().x;
+            let x = (area_r.center().x - total_w * 0.5).max(area_r.left());
+            let icon_r =
+                Rect::from_center_size(Pos2::new(x + icon_w * 0.5, cy), Vec2::splat(icon_w));
+            icons::paint_icon(ui.painter(), icon_r, Icon::Terminal, pal.cyan);
+            theme::paint_galley_left_centered(ui.painter(), x + icon_w + g, cy, text_g, pal.text_muted);
+        } else {
+            ScrollArea::vertical()
+                .id_salt("embedded_terminal_scroll")
+                .max_height(card_inner_h)
+                .min_scrolled_height(card_inner_h)
+                .stick_to_bottom(true)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    for line in &state.terminal_lines {
+                        let color = match line.category.as_str() {
+                            "prompt" => pal.accent,
+                            "stderr" | "error" => pal.danger,
+                            "system" => pal.text_muted,
+                            _ => pal.text_primary,
+                        };
+                        ui.label(
+                            RichText::new(&line.text)
+                                .monospace()
+                                .size(12.0)
+                                .color(color),
+                        );
+                    }
+                });
+        }
+    });
+
+    ui.add_space(gap);
+
+    // Bottom command bar (32px exact total height)
+    egui::Frame::none()
+        .fill(pal.bg_surface)
+        .stroke(Stroke::new(1.2_f32, pal.cyan.gamma_multiply(0.45)))
+        .rounding(Rounding::same(12.0))
+        .inner_margin(Margin::symmetric(8.0, 4.0))
+        .show(ui, |ui| {
+            ui.set_height(22.0);
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 7.0;
+
+                // Cute PS> prompt pill
+                let ps_g = ui.fonts(|f| {
+                    f.layout_no_wrap("PS>".to_string(), FontId::monospace(10.5), pal.cyan)
+                });
+                let (pr_r, _) = ui.allocate_exact_size(Vec2::new(34.0, 20.0), Sense::hover());
+                ui.painter()
+                    .rect_filled(pr_r, Rounding::same(7.0), pal.cyan_soft);
+                theme::paint_galley_centered(ui.painter(), pr_r.center(), ps_g, pal.cyan);
+
+                let edit_w = (ui.available_width() - 62.0).max(80.0);
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut state.terminal_input)
+                        .frame(false)
+                        .hint_text(
+                            RichText::new("输入 PowerShell 命令并按 Enter 执行…")
+                                .size(12.0)
+                                .color(pal.text_muted),
+                        )
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(edit_w),
+                );
+
+                if state.focus_terminal_next_frame {
+                    resp.request_focus();
+                    state.focus_terminal_next_frame = false;
+                }
+
+                // Up / Down command history navigation while focused
+                if resp.has_focus() && !state.terminal_history.is_empty() {
+                    if ui.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+                        let next_idx = match state.terminal_history_idx {
+                            None => state.terminal_history.len() - 1,
+                            Some(0) => 0,
+                            Some(i) => i - 1,
+                        };
+                        state.terminal_history_idx = Some(next_idx);
+                        state.terminal_input = state.terminal_history[next_idx].clone();
+                    } else if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                        if let Some(i) = state.terminal_history_idx {
+                            if i + 1 < state.terminal_history.len() {
+                                state.terminal_history_idx = Some(i + 1);
+                                state.terminal_input = state.terminal_history[i + 1].clone();
+                            } else {
+                                state.terminal_history_idx = None;
+                                state.terminal_input.clear();
+                            }
+                        }
+                    }
+                }
+
+                let can_run = !state.terminal_input.trim().is_empty();
+                let (btn_r, btn_resp) = ui.allocate_exact_size(
+                    Vec2::new(50.0, 22.0),
+                    if can_run { Sense::click() } else { Sense::hover() },
+                );
+                let (btn_bg, btn_fg) = if can_run {
+                    (
+                        if btn_resp.hovered() {
+                            pal.accent.gamma_multiply(0.92)
+                        } else {
+                            pal.accent
+                        },
+                        Color32::WHITE,
+                    )
+                } else {
+                    (pal.cyan_soft, pal.cyan)
+                };
+                ui.painter()
+                    .rect_filled(btn_r, Rounding::same(8.0), btn_bg);
+                let run_g = ui.fonts(|f| {
+                    f.layout_no_wrap("执行".to_string(), FontId::proportional(11.0), btn_fg)
+                });
+                theme::paint_galley_centered(ui.painter(), btn_r.center(), run_g, btn_fg);
+
+                let submit = (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                    || (can_run && btn_resp.clicked());
+                if submit {
+                    let cmd = state.terminal_input.trim().to_string();
+                    if !cmd.is_empty() {
+                        state.terminal_input.clear();
+                        state.terminal_history_idx = None;
+                        if state.terminal_history.last().map(String::as_str) != Some(cmd.as_str()) {
+                            state.terminal_history.push(cmd.clone());
+                            if state.terminal_history.len() > 200 {
+                                state.terminal_history.remove(0);
+                            }
+                        }
+                        actions.push(DebugPanelAction::RunTerminalCommand(cmd));
+                        resp.request_focus();
+                    }
+                }
+            });
+        });
+}
+
 fn show_variables_and_stack(
     ui: &mut egui::Ui,
     state: &mut DebugPanelState,
     debug_state: &DebugState,
+    body_h: f32,
     pal: &ThemePalette,
     actions: &mut Vec<DebugPanelAction>,
 ) {
-    let avail_h = ui.available_height().max(64.0);
+    let inner_h = (body_h - 18.0 - 2.0).max(32.0);
 
     inner_card_frame(pal).show(ui, |ui| {
-        let inner_h = (avail_h - 18.0).max(48.0);
+        ui.set_height(inner_h);
+        ui.set_width(ui.available_width());
         if !matches!(debug_state, DebugState::Paused { .. }) && state.stack_frames.is_empty() {
             let (area_r, _) =
                 ui.allocate_exact_size(Vec2::new(ui.available_width(), inner_h), Sense::hover());
@@ -543,7 +846,7 @@ fn show_variables_and_stack(
                 ui.add_space(4.0);
                 ScrollArea::vertical()
                     .id_salt("debug_stack_scroll")
-                    .max_height((inner_h - 22.0).max(40.0))
+                    .max_height((inner_h - 22.0).max(20.0))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         for frame in &state.stack_frames {
@@ -613,7 +916,7 @@ fn show_variables_and_stack(
                 ui.add_space(4.0);
                 ScrollArea::vertical()
                     .id_salt("debug_vars_scroll")
-                    .max_height((inner_h - 22.0).max(40.0))
+                    .max_height((inner_h - 22.0).max(20.0))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         let Some(frame_id) = state
@@ -751,12 +1054,14 @@ fn render_variable(
 fn show_breakpoints(
     ui: &mut egui::Ui,
     breakpoints: &[Breakpoint],
+    body_h: f32,
     pal: &ThemePalette,
     actions: &mut Vec<DebugPanelAction>,
 ) {
-    let avail_h = ui.available_height().max(64.0);
+    let inner_h = (body_h - 18.0 - 2.0).max(32.0);
     inner_card_frame(pal).show(ui, |ui| {
-        let inner_h = (avail_h - 18.0).max(48.0);
+        ui.set_height(inner_h);
+        ui.set_width(ui.available_width());
         if breakpoints.is_empty() {
             let (area_r, _) =
                 ui.allocate_exact_size(Vec2::new(ui.available_width(), inner_h), Sense::hover());
@@ -791,8 +1096,10 @@ fn show_breakpoints(
         ScrollArea::vertical()
             .id_salt("debug_breakpoints_scroll")
             .max_height(inner_h)
+            .min_scrolled_height(inner_h)
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
                 for bp in breakpoints {
                     let row_w = ui.available_width();
                     let (row_r, row_resp) =

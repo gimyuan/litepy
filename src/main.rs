@@ -7,6 +7,7 @@ mod editor;
 mod fonts;
 mod git;
 mod intel;
+mod terminal;
 mod types;
 mod ui;
 mod workspace;
