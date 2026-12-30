@@ -135,6 +135,13 @@ pub struct GitCommitInfo {
     pub message: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitStashEntry {
+    pub index: usize,
+    pub reference: String,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct GitRepoSnapshot {
     pub is_repo: bool,
@@ -144,6 +151,7 @@ pub struct GitRepoSnapshot {
     pub behind: usize,
     pub entries: Vec<GitFileEntry>,
     pub recent_commits: Vec<GitCommitInfo>,
+    pub stashes: Vec<GitStashEntry>,
     pub error: Option<String>,
 }
 

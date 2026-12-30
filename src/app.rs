@@ -583,29 +583,33 @@ impl LitePyApp {
                         self.set_toast(err);
                     }
                 },
-                GitTaskResult::Action { action, result } => match result {
-                    Ok(msg) => {
-                        if action == "commit" {
-                            self.sidebar.git.commit_message.clear();
-                        }
-                        if action == "discard" {
-                            for tab in &mut self.editor.tabs {
-                                if !tab.is_dirty && tab.path.is_some() {
-                                    let _ = tab.reload();
-                                }
+                GitTaskResult::Action { action, result } => {
+                    let should_reload_tabs = matches!(
+                        action.as_str(),
+                        "pull" | "pull_keep_local" | "stash_save" | "stash_pop" | "discard"
+                    );
+                    match result {
+                        Ok(msg) => {
+                            if action == "commit" {
+                                self.sidebar.git.commit_message.clear();
                             }
-                            if let Some(ws) = &mut self.workspace {
-                                let _ = ws.refresh();
+                            if should_reload_tabs {
+                                self.reload_open_tabs_from_disk();
                             }
+                            self.sidebar.git.status_banner = Some((msg.clone(), false));
+                            self.set_toast(msg);
                         }
-                        self.sidebar.git.status_banner = Some((msg.clone(), false));
-                        self.set_toast(msg);
+                        Err(err) => {
+                            // Even on conflict after pull_keep_local / stash_pop, reload files so
+                            // conflict markers or restored state appear immediately in open tabs.
+                            if should_reload_tabs {
+                                self.reload_open_tabs_from_disk();
+                            }
+                            self.sidebar.git.status_banner = Some((err.clone(), true));
+                            self.set_toast(err);
+                        }
                     }
-                    Err(err) => {
-                        self.sidebar.git.status_banner = Some((err.clone(), true));
-                        self.set_toast(err);
-                    }
-                },
+                }
             }
         }
         self.sidebar.git.busy = self.git_worker.is_busy();
@@ -1910,6 +1914,21 @@ impl LitePyApp {
         }
     }
 
+    fn reload_open_tabs_from_disk(&mut self) {
+        for tab in &mut self.editor.tabs {
+            if let Some(path) = tab.path.clone() {
+                if path.is_file() && tab.reload().is_ok() {
+                    self.intel.update_buffer(&path, &tab.content);
+                }
+            }
+        }
+        if let Some(ws) = &mut self.workspace {
+            let _ = ws.refresh();
+            let root = ws.root().to_path_buf();
+            self.intel.index_workspace(&root);
+        }
+    }
+
     fn handle_git_action(&mut self, action: GitPanelAction) {
         let Some(root) = self.git_repo_root() else {
             return;
@@ -1919,13 +1938,27 @@ impl LitePyApp {
                 self.sidebar.git.busy_label = "刷新中…".to_string();
                 self.git_worker.request_snapshot(root);
             }
-            GitPanelAction::Pull => {
-                self.sidebar.git.busy_label = "拉取中…".to_string();
-                self.git_worker.request_pull(root);
+            GitPanelAction::PullKeepLocal => {
+                let _ = self.editor.save_all();
+                self.sidebar.git.busy_label = "安全拉取中…".to_string();
+                self.git_worker.request_pull_keep_local(root);
             }
             GitPanelAction::Push => {
                 self.sidebar.git.busy_label = "推送中…".to_string();
                 self.git_worker.request_push(root);
+            }
+            GitPanelAction::StashSave => {
+                let _ = self.editor.save_all();
+                self.sidebar.git.busy_label = "储藏中…".to_string();
+                self.git_worker.request_stash_save(root, None);
+            }
+            GitPanelAction::StashPop(stash_ref) => {
+                self.sidebar.git.busy_label = "恢复储藏中…".to_string();
+                self.git_worker.request_stash_pop(root, stash_ref);
+            }
+            GitPanelAction::StashDrop(stash_ref) => {
+                self.sidebar.git.busy_label = "删除储藏中…".to_string();
+                self.git_worker.request_stash_drop(root, stash_ref);
             }
             GitPanelAction::Commit(msg) => {
                 self.sidebar.git.busy_label = "提交中…".to_string();

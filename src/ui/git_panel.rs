@@ -3,15 +3,18 @@ use eframe::egui::{
     Stroke, Vec2,
 };
 
-use crate::types::{GitFileEntry, GitFileStatus, GitRepoSnapshot};
+use crate::types::{GitFileEntry, GitFileStatus, GitRepoSnapshot, GitStashEntry};
 use crate::ui::icons::{self, Icon};
 use crate::ui::theme::{self, ThemePalette};
 
 #[derive(Debug, Clone)]
 pub enum GitPanelAction {
     Refresh,
-    Pull,
+    PullKeepLocal,
     Push,
+    StashSave,
+    StashPop(Option<String>),
+    StashDrop(String),
     Commit(String),
     StageAll,
     StageFile(String),
@@ -66,14 +69,14 @@ pub fn show(
                 enabled,
                 Vec2::splat(22.0),
                 Icon::ArrowDown,
-                "拉取 (Git Pull)",
+                "安全拉取远端（自动储藏并保留本地修改）",
                 false,
                 pal.text_secondary,
                 pal,
             )
             .clicked()
             {
-                action = Some(GitPanelAction::Pull);
+                action = Some(GitPanelAction::PullKeepLocal);
             }
             if icons::icon_button_enabled(
                 ui,
@@ -94,7 +97,7 @@ pub fn show(
 
     ui.add_space(8.0);
 
-    // Cute Q-style empty / non-Git card matching Files empty card!
+    // Cute Q-style empty / non-Git card
     if !snapshot.is_repo {
         egui::Frame::none()
             .fill(pal.bg_surface)
@@ -183,6 +186,161 @@ pub fn show(
         }
     });
 
+    ui.add_space(7.0);
+
+    // Quick Actions row: 安全拉取 / 储藏 / 恢复 (direct-painted Q-style pills!)
+    {
+        let avail_w = ui.available_width();
+        let gap = 6.0;
+        let pull_w = ((avail_w - gap * 2.0) * 0.40).max(76.0);
+        let stash_w = ((avail_w - gap * 2.0) * 0.26).max(46.0);
+        let pop_w = (avail_w - pull_w - stash_w - gap * 2.0).max(52.0);
+        let has_changes = !snapshot.entries.is_empty();
+        let stash_count = snapshot.stashes.len();
+        let has_stashes = stash_count > 0;
+        let enabled_base = !state.busy;
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+
+            // 1. 安全拉取
+            let (pr, p_resp) = ui.allocate_exact_size(
+                Vec2::new(pull_w, 26.0),
+                if enabled_base {
+                    Sense::click()
+                } else {
+                    Sense::hover()
+                },
+            );
+            let (p_bg, p_fg) = if enabled_base {
+                (
+                    if p_resp.hovered() {
+                        pal.bg_hover
+                    } else {
+                        pal.accent_soft
+                    },
+                    pal.accent,
+                )
+            } else {
+                (pal.bg_rail, pal.text_muted)
+            };
+            ui.painter()
+                .rect_filled(pr, Rounding::same(9.0), p_bg);
+            ui.painter().rect_stroke(
+                pr,
+                Rounding::same(9.0),
+                Stroke::new(1.0_f32, p_fg.gamma_multiply(0.35)),
+            );
+            let p_g = ui.fonts(|f| {
+                f.layout_no_wrap("安全拉取".to_string(), FontId::proportional(11.0), p_fg)
+            });
+            let p_inner_w = 13.0 + 4.0 + p_g.size().x;
+            let p_x = (pr.center().x - p_inner_w * 0.5).round();
+            let p_icon = Rect::from_center_size(
+                Pos2::new(p_x + 6.0, pr.center().y),
+                Vec2::splat(11.5),
+            );
+            icons::paint_icon(ui.painter(), p_icon, Icon::ArrowDown, p_fg);
+            theme::paint_galley_left_centered(ui.painter(), p_x + 15.0, pr.center().y, p_g, p_fg);
+            if p_resp
+                .on_hover_text("自动储藏本地修改 -> 拉取远端 -> 恢复本地修改")
+                .clicked()
+                && enabled_base
+            {
+                action = Some(GitPanelAction::PullKeepLocal);
+            }
+
+            // 2. 储藏
+            let can_stash = enabled_base && has_changes;
+            let (sr, s_resp) = ui.allocate_exact_size(
+                Vec2::new(stash_w, 26.0),
+                if can_stash {
+                    Sense::click()
+                } else {
+                    Sense::hover()
+                },
+            );
+            let (s_bg, s_fg) = if can_stash {
+                (
+                    if s_resp.hovered() {
+                        pal.bg_hover
+                    } else {
+                        pal.secondary_soft
+                    },
+                    pal.secondary,
+                )
+            } else {
+                (pal.bg_rail, pal.text_muted.gamma_multiply(0.65))
+            };
+            ui.painter()
+                .rect_filled(sr, Rounding::same(9.0), s_bg);
+            if can_stash {
+                ui.painter().rect_stroke(
+                    sr,
+                    Rounding::same(9.0),
+                    Stroke::new(1.0_f32, s_fg.gamma_multiply(0.35)),
+                );
+            }
+            let s_g = ui.fonts(|f| {
+                f.layout_no_wrap("储藏".to_string(), FontId::proportional(11.0), s_fg)
+            });
+            theme::paint_galley_centered(ui.painter(), sr.center(), s_g, s_fg);
+            if s_resp
+                .on_hover_text("将当前未提交修改临时存入储藏列表")
+                .clicked()
+                && can_stash
+            {
+                action = Some(GitPanelAction::StashSave);
+            }
+
+            // 3. 恢复 / 恢复 (N)
+            let can_pop = enabled_base && has_stashes;
+            let pop_label = if has_stashes {
+                format!("恢复 ({})", stash_count)
+            } else {
+                "恢复".to_string()
+            };
+            let (rr, r_resp) = ui.allocate_exact_size(
+                Vec2::new(pop_w, 26.0),
+                if can_pop {
+                    Sense::click()
+                } else {
+                    Sense::hover()
+                },
+            );
+            let (r_bg, r_fg) = if can_pop {
+                (
+                    if r_resp.hovered() {
+                        pal.bg_hover
+                    } else {
+                        pal.success_soft
+                    },
+                    pal.success,
+                )
+            } else {
+                (pal.bg_rail, pal.text_muted.gamma_multiply(0.65))
+            };
+            ui.painter()
+                .rect_filled(rr, Rounding::same(9.0), r_bg);
+            if can_pop {
+                ui.painter().rect_stroke(
+                    rr,
+                    Rounding::same(9.0),
+                    Stroke::new(1.0_f32, r_fg.gamma_multiply(0.35)),
+                );
+            }
+            let r_g = ui.fonts(|f| f.layout_no_wrap(pop_label, FontId::proportional(11.0), r_fg));
+            theme::paint_galley_centered(ui.painter(), rr.center(), r_g, r_fg);
+            if r_resp
+                .on_hover_text("恢复最近一次储藏的本地修改 (git stash pop)")
+                .clicked()
+                && can_pop
+            {
+                action = Some(GitPanelAction::StashPop(None));
+            }
+        });
+    }
+
     ui.add_space(8.0);
 
     let staged_entries: Vec<&GitFileEntry> = snapshot
@@ -239,7 +397,6 @@ pub fn show(
 
             ui.add_space(6.0);
 
-            // Direct-painted full-width rounded accent `提交更改` pill button
             let commit_label = if staged_entries.is_empty() {
                 "提交更改（先暂存文件）".to_string()
             } else {
@@ -267,13 +424,10 @@ pub fn show(
             };
             ui.painter()
                 .rect_filled(btn_r, Rounding::same(10.0), btn_bg);
-            ui.painter().text(
-                btn_r.center(),
-                Align2::CENTER_CENTER,
-                commit_label,
-                FontId::proportional(12.0),
-                btn_fg,
-            );
+            let commit_g = ui.fonts(|f| {
+                f.layout_no_wrap(commit_label, FontId::proportional(12.0), btn_fg)
+            });
+            theme::paint_galley_centered(ui.painter(), btn_r.center(), commit_g, btn_fg);
             if can_commit && btn_resp.clicked() {
                 action = Some(GitPanelAction::Commit(
                     state.commit_message.trim().to_string(),
@@ -406,6 +560,30 @@ pub fn show(
                 }
             });
 
+            if !snapshot.stashes.is_empty() {
+                ui.add_space(6.0);
+
+                // Collapsible Stash List Q-style sub-card
+                git_section_card(pal).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    egui::CollapsingHeader::new(
+                        RichText::new(format!("储藏列表 ({})", snapshot.stashes.len()))
+                            .size(11.5)
+                            .strong()
+                            .color(pal.secondary),
+                    )
+                    .id_salt("git_stashes_section")
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        for stash in &snapshot.stashes {
+                            if let Some(a) = render_stash_row(ui, stash, !state.busy, pal) {
+                                action = Some(a);
+                            }
+                        }
+                    });
+                });
+            }
+
             ui.add_space(6.0);
 
             // Recent commits sub-card
@@ -536,11 +714,10 @@ fn render_file_row(
         Pos2::new(row_rect.left() + 20.0, row_rect.top()),
         Pos2::new(row_rect.left() + 20.0 + text_max_w, row_rect.bottom()),
     );
-    ui.painter().with_clip_rect(text_clip).galley(
-        Pos2::new(
-            row_rect.left() + 20.0,
-            row_rect.center().y - galley.size().y * 0.5,
-        ),
+    theme::paint_galley_left_centered(
+        &ui.painter().with_clip_rect(text_clip),
+        row_rect.left() + 20.0,
+        row_rect.center().y,
         galley,
         pal.text_primary,
     );
@@ -617,6 +794,125 @@ fn render_file_row(
         });
     }
 
+    action
+}
+
+fn render_stash_row(
+    ui: &mut egui::Ui,
+    stash: &GitStashEntry,
+    enabled: bool,
+    pal: &ThemePalette,
+) -> Option<GitPanelAction> {
+    let mut action = None;
+    let row_w = ui.available_width();
+    let row_h = 28.0;
+    let (row_r, row_resp) = ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::hover());
+    let hovered = row_resp.hovered() || ui.rect_contains_pointer(row_r);
+
+    if hovered {
+        ui.painter()
+            .rect_filled(row_r, Rounding::same(7.0), pal.bg_hover);
+    }
+
+    let ref_g = ui.fonts(|f| {
+        f.layout_no_wrap(
+            stash.reference.clone(),
+            FontId::monospace(10.0),
+            pal.secondary,
+        )
+    });
+    let pill_w = (ref_g.size().x + 10.0).ceil();
+    let pill_r = Rect::from_center_size(
+        Pos2::new(row_r.left() + 4.0 + pill_w * 0.5, row_r.center().y),
+        Vec2::new(pill_w, 18.0),
+    );
+    ui.painter()
+        .rect_filled(pill_r, Rounding::same(6.0), pal.secondary_soft);
+    theme::paint_galley_centered(ui.painter(), pill_r.center(), ref_g, pal.secondary);
+
+    let action_area_w = if hovered { 54.0 } else { 4.0 };
+    let msg_x = pill_r.right() + 6.0;
+    let msg_max_w = (row_r.right() - action_area_w - msg_x).max(20.0);
+    let msg_g = ui.fonts(|f| {
+        f.layout_no_wrap(
+            stash.message.clone(),
+            FontId::proportional(11.5),
+            pal.text_primary,
+        )
+    });
+    let clip = Rect::from_min_max(
+        Pos2::new(msg_x, row_r.top()),
+        Pos2::new(msg_x + msg_max_w, row_r.bottom()),
+    );
+    theme::paint_galley_left_centered(
+        &ui.painter().with_clip_rect(clip),
+        msg_x,
+        row_r.center().y,
+        msg_g,
+        pal.text_primary,
+    );
+
+    if hovered {
+        let btn_rect = Rect::from_min_max(
+            Pos2::new(row_r.right() - action_area_w, row_r.top() + 3.0),
+            Pos2::new(row_r.right() - 2.0, row_r.bottom() - 3.0),
+        );
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(btn_rect), |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                if icons::icon_button_enabled(
+                    ui,
+                    enabled,
+                    Vec2::splat(20.0),
+                    Icon::Close,
+                    "删除此储藏 (git stash drop)",
+                    false,
+                    pal.danger,
+                    pal,
+                )
+                .clicked()
+                {
+                    action = Some(GitPanelAction::StashDrop(stash.reference.clone()));
+                }
+
+                let (pr, p_resp) = ui.allocate_exact_size(
+                    Vec2::new(30.0, 20.0),
+                    if enabled {
+                        Sense::click()
+                    } else {
+                        Sense::hover()
+                    },
+                );
+                ui.painter().rect_filled(
+                    pr,
+                    Rounding::same(6.0),
+                    if enabled && p_resp.hovered() {
+                        pal.success
+                    } else {
+                        pal.success_soft
+                    },
+                );
+                let fg = if enabled && p_resp.hovered() {
+                    Color32::WHITE
+                } else {
+                    pal.success
+                };
+                let pg = ui.fonts(|f| {
+                    f.layout_no_wrap("恢复".to_string(), FontId::proportional(10.0), fg)
+                });
+                theme::paint_galley_centered(ui.painter(), pr.center(), pg, fg);
+                if enabled
+                    && p_resp
+                        .on_hover_text(format!("弹出并恢复 {}", stash.reference))
+                        .clicked()
+                {
+                    action = Some(GitPanelAction::StashPop(Some(stash.reference.clone())));
+                }
+            });
+        });
+    }
+
+    row_resp.on_hover_text(format!("{}: {}", stash.reference, stash.message));
     action
 }
 

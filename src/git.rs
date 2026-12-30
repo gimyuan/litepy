@@ -1,4 +1,6 @@
-use crate::types::{GitCommitInfo, GitFileEntry, GitFileStatus, GitRepoSnapshot};
+use crate::types::{
+    GitCommitInfo, GitFileEntry, GitFileStatus, GitRepoSnapshot, GitStashEntry,
+};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -145,6 +147,8 @@ impl GitClient {
             _ => Vec::new(),
         };
 
+        let stashes = Self::list_stashes(&root);
+
         GitRepoSnapshot {
             is_repo: true,
             root: Some(root),
@@ -153,6 +157,7 @@ impl GitClient {
             behind,
             entries,
             recent_commits,
+            stashes,
             error: None,
         }
     }
@@ -296,6 +301,160 @@ impl GitClient {
         } else {
             Err(error_or_default(&out, "git pull failed"))
         }
+    }
+
+    /// Lists stash entries in the repository (`stash@{0}`, `stash@{1}`, ...).
+    pub fn list_stashes(repo_root: &Path) -> Vec<GitStashEntry> {
+        match run_git(repo_root, &["stash", "list", "--pretty=format:%gd%x1f%gs"]) {
+            Ok(out) if out.success => parse_stash_list_output(&out.stdout),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Saves current uncommitted changes (including untracked files) to the stash list.
+    pub fn stash_save(repo_root: &Path, message: Option<&str>) -> Result<String, String> {
+        if !Self::has_local_changes(repo_root)? {
+            return Err("当前没有可储藏的本地修改。".to_string());
+        }
+
+        let msg = message
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .unwrap_or("LitePy 手动储藏");
+
+        let out = run_git(repo_root, &["stash", "push", "--include-untracked", "-m", msg])?;
+        if out.success {
+            let summary = combine_output(&out.stdout, &out.stderr);
+            Ok(if summary.is_empty() {
+                format!("已储藏本地修改：{msg}")
+            } else {
+                summary
+            })
+        } else {
+            Err(error_or_default(&out, "git stash push failed"))
+        }
+    }
+
+    /// Pops the latest stash (or the specified `stash_ref`) back into the working tree.
+    pub fn stash_pop(repo_root: &Path, stash_ref: Option<&str>) -> Result<String, String> {
+        let mut args = vec!["stash", "pop"];
+        if let Some(reference) = stash_ref.map(str::trim).filter(|r| !r.is_empty()) {
+            args.push(reference);
+        }
+
+        let out = run_git(repo_root, &args)?;
+        if out.success {
+            let summary = combine_output(&out.stdout, &out.stderr);
+            Ok(if summary.is_empty() {
+                "已恢复储藏的本地修改。".to_string()
+            } else {
+                summary
+            })
+        } else {
+            Err(error_or_default(&out, "git stash pop failed"))
+        }
+    }
+
+    /// Drops the specified `stash_ref` from the stash list.
+    pub fn stash_drop(repo_root: &Path, stash_ref: &str) -> Result<String, String> {
+        let reference = stash_ref.trim();
+        if reference.is_empty() {
+            return Err("储藏引用不能为空。".to_string());
+        }
+
+        let out = run_git(repo_root, &["stash", "drop", reference])?;
+        if out.success {
+            let summary = combine_output(&out.stdout, &out.stderr);
+            Ok(if summary.is_empty() {
+                format!("已删除储藏 {reference}。")
+            } else {
+                summary
+            })
+        } else {
+            Err(error_or_default(
+                &out,
+                &format!("git stash drop {reference} failed"),
+            ))
+        }
+    }
+
+    /// Pulls remote updates while preserving local uncommitted changes via auto-stash.
+    pub fn pull_keep_local(repo_root: &Path) -> Result<String, String> {
+        if !Self::has_local_changes(repo_root)? {
+            return Self::pull(repo_root);
+        }
+
+        let before = Self::list_stashes(repo_root).len();
+        let stash_out = run_git(
+            repo_root,
+            &[
+                "stash",
+                "push",
+                "--include-untracked",
+                "-m",
+                "litepy-autostash",
+            ],
+        )?;
+        if !stash_out.success {
+            return Err(error_or_default(
+                &stash_out,
+                "安全拉取前自动储藏本地修改失败。",
+            ));
+        }
+
+        let stashed = Self::list_stashes(repo_root).len() > before;
+
+        let pull_out = run_git(repo_root, &["pull"])?;
+        if !pull_out.success {
+            let pull_err = error_or_default(&pull_out, "git pull failed");
+            if stashed {
+                let pop_out = run_git(repo_root, &["stash", "pop"])?;
+                if !pop_out.success {
+                    let pop_err = error_or_default(&pop_out, "git stash pop failed");
+                    return Err(format!(
+                        "拉取远端失败：{pull_err}（自动恢复本地储藏时也发生异常：{pop_err}，改动仍保留在储藏列表中）"
+                    ));
+                }
+            }
+            return Err(format!(
+                "拉取远端失败（已还原你的本地修改）：{pull_err}"
+            ));
+        }
+
+        if stashed {
+            let pop_out = run_git(repo_root, &["stash", "pop"])?;
+            if !pop_out.success {
+                return Err(
+                    "已拉取远端代码，但恢复本地修改时发生冲突（原改动仍安全保存在储藏列表中，请解决冲突）。"
+                        .to_string(),
+                );
+            }
+            let pull_summary = combine_output(&pull_out.stdout, &pull_out.stderr);
+            let short = pull_summary
+                .lines()
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            return Ok(match short {
+                Some(line) => format!("已安全拉取远端代码，并保留了你的本地修改。（{line}）"),
+                None => "已安全拉取远端代码，并保留了你的本地修改。".to_string(),
+            });
+        }
+
+        let summary = combine_output(&pull_out.stdout, &pull_out.stderr);
+        Ok(if summary.is_empty() {
+            "Pull completed.".to_string()
+        } else {
+            summary
+        })
+    }
+
+    fn has_local_changes(repo_root: &Path) -> Result<bool, String> {
+        let out = run_git(repo_root, &["status", "--porcelain=v1", "-uall"])?;
+        if !out.success {
+            return Err(error_or_default(&out, "git status failed"));
+        }
+        Ok(out.stdout.lines().any(|line| !line.trim().is_empty()))
     }
 
     fn has_head(repo_root: &Path) -> Result<bool, String> {
@@ -447,21 +606,40 @@ impl GitWorker {
         self.spawn_mutating_action("pull", repo_root, GitClient::pull);
     }
 
+    pub fn request_pull_keep_local(&self, repo_root: PathBuf) {
+        self.spawn_mutating_action("pull_keep_local", repo_root, GitClient::pull_keep_local);
+    }
+
+    pub fn request_stash_save(&self, repo_root: PathBuf, message: Option<String>) {
+        self.spawn_mutating_action("stash_save", repo_root, move |root| {
+            GitClient::stash_save(root, message.as_deref())
+        });
+    }
+
+    pub fn request_stash_pop(&self, repo_root: PathBuf, stash_ref: Option<String>) {
+        self.spawn_mutating_action("stash_pop", repo_root, move |root| {
+            GitClient::stash_pop(root, stash_ref.as_deref())
+        });
+    }
+
+    pub fn request_stash_drop(&self, repo_root: PathBuf, stash_ref: String) {
+        self.spawn_mutating_action("stash_drop", repo_root, move |root| {
+            GitClient::stash_drop(root, &stash_ref)
+        });
+    }
+
     fn spawn_mutating_action<F>(&self, action_name: &'static str, repo_root: PathBuf, op: F)
     where
         F: FnOnce(&Path) -> Result<String, String> + Send + 'static,
     {
         self.spawn_task(move |tx| {
             let result = op(&repo_root);
-            let ok = result.is_ok();
             let _ = tx.send(GitTaskResult::Action {
                 action: action_name.to_string(),
                 result,
             });
-            if ok {
-                let snap = GitClient::snapshot(&repo_root);
-                let _ = tx.send(GitTaskResult::Snapshot(snap));
-            }
+            let snap = GitClient::snapshot(&repo_root);
+            let _ = tx.send(GitTaskResult::Snapshot(snap));
         });
     }
 
@@ -724,6 +902,27 @@ fn parse_log_output(output: &str) -> Vec<GitCommitInfo> {
         });
     }
     commits
+}
+
+fn parse_stash_list_output(output: &str) -> Vec<GitStashEntry> {
+    let mut stashes = Vec::new();
+    for (idx, raw_line) in output.lines().enumerate() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.splitn(2, '\x1f');
+        let Some(reference) = parts.next() else {
+            continue;
+        };
+        let message = parts.next().unwrap_or("");
+        stashes.push(GitStashEntry {
+            index: idx,
+            reference: reference.trim().to_string(),
+            message: message.trim().to_string(),
+        });
+    }
+    stashes
 }
 
 fn build_untracked_diff(full_path: &Path, rel_path: &str) -> Result<String, String> {
@@ -1141,5 +1340,167 @@ mod tests {
         let async_snap = got_snapshot.expect("GitWorker should return snapshot");
         assert!(async_snap.is_repo);
         assert_eq!(async_snap.recent_commits.len(), 1);
+    }
+
+    #[test]
+    fn test_parse_stash_list_output() {
+        let raw = "stash@{0}\x1fOn main: litepy-autostash\r\n\
+                   stash@{1}\x1fOn dev: 保存草稿\n";
+        let stashes = parse_stash_list_output(raw);
+        assert_eq!(stashes.len(), 2);
+        assert_eq!(
+            stashes[0],
+            GitStashEntry {
+                index: 0,
+                reference: "stash@{0}".to_string(),
+                message: "On main: litepy-autostash".to_string(),
+            }
+        );
+        assert_eq!(
+            stashes[1],
+            GitStashEntry {
+                index: 1,
+                reference: "stash@{1}".to_string(),
+                message: "On dev: 保存草稿".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn test_pull_keep_local_preserves_uncommitted_changes_and_stash_ops() {
+        let dir = TempDirGuard::new("pull_keep_local");
+        let root = dir.path();
+        let remote = root.join("remote.git");
+        let clone_a = root.join("clone_a");
+        let clone_b = root.join("clone_b");
+
+        std::fs::create_dir_all(&remote).unwrap();
+        assert!(run_git(&remote, &["init", "--bare"]).unwrap().success);
+
+        let remote_str = remote.to_string_lossy().to_string();
+        assert!(run_git(root, &["clone", &remote_str, "clone_a"])
+            .unwrap()
+            .success);
+
+        let configure = |repo: &Path| {
+            assert!(run_git(repo, &["config", "user.name", "LitePy Tester"])
+                .unwrap()
+                .success);
+            assert!(
+                run_git(repo, &["config", "user.email", "tester@litepy.local"])
+                    .unwrap()
+                    .success
+            );
+            assert!(run_git(repo, &["config", "commit.gpgsign", "false"])
+                .unwrap()
+                .success);
+            assert!(run_git(repo, &["config", "core.autocrlf", "false"])
+                .unwrap()
+                .success);
+        };
+
+        configure(&clone_a);
+
+        // Initial 10-line app.py committed and pushed from clone_a.
+        let initial_lines: String = (1..=10).map(|i| format!("line_{i} = {i}\n")).collect();
+        std::fs::write(clone_a.join("app.py"), &initial_lines).unwrap();
+        GitClient::stage_all(&clone_a).unwrap();
+        GitClient::commit(&clone_a, "initial commit").unwrap();
+        assert!(run_git(&clone_a, &["push", "-u", "origin", "HEAD"])
+            .unwrap()
+            .success);
+
+        // Clone B from the same bare remote.
+        assert!(run_git(root, &["clone", &remote_str, "clone_b"])
+            .unwrap()
+            .success);
+        configure(&clone_b);
+
+        // clone_b edits line 1 of app.py + adds remote_file.py, commits, pushes.
+        let b_content = initial_lines.replacen("line_1 = 1", "line_1 = 'remote_update'", 1);
+        std::fs::write(clone_b.join("app.py"), &b_content).unwrap();
+        std::fs::write(clone_b.join("remote_file.py"), "REMOTE = True\n").unwrap();
+        GitClient::stage_all(&clone_b).unwrap();
+        GitClient::commit(&clone_b, "remote update line 1").unwrap();
+        GitClient::push(&clone_b).unwrap();
+
+        // clone_a edits line 10 of the SAME app.py + creates untracked local_draft.txt (uncommitted).
+        let a_content = initial_lines.replacen("line_10 = 10", "line_10 = 'local_edit'", 1);
+        std::fs::write(clone_a.join("app.py"), &a_content).unwrap();
+        std::fs::write(clone_a.join("local_draft.txt"), "我的草稿\n").unwrap();
+
+        // Safe pull on clone_a: must preserve local edits + untracked file and apply remote changes!
+        let pull_msg = GitClient::pull_keep_local(&clone_a).expect("pull_keep_local should succeed");
+        assert!(
+            pull_msg.contains("已安全拉取远端代码"),
+            "unexpected pull_keep_local message: {pull_msg}"
+        );
+        assert!(clone_a.join("remote_file.py").is_file());
+        assert_eq!(
+            std::fs::read_to_string(clone_a.join("local_draft.txt")).unwrap(),
+            "我的草稿\n"
+        );
+        let merged_app = std::fs::read_to_string(clone_a.join("app.py")).unwrap();
+        assert!(
+            merged_app.contains("line_1 = 'remote_update'"),
+            "remote line 1 missing: {merged_app}"
+        );
+        assert!(
+            merged_app.contains("line_10 = 'local_edit'"),
+            "local line 10 missing: {merged_app}"
+        );
+        assert!(GitClient::list_stashes(&clone_a).is_empty());
+
+        // Test stash_save -> clean tree + 1 stash -> stash_pop -> restored + 0 stashes.
+        let save_msg =
+            GitClient::stash_save(&clone_a, Some("临时保存")).expect("stash_save should succeed");
+        assert!(!save_msg.is_empty());
+        let snap_stashed = GitClient::snapshot(&clone_a);
+        assert!(snap_stashed.entries.is_empty());
+        assert_eq!(snap_stashed.stashes.len(), 1);
+        assert_eq!(snap_stashed.stashes[0].reference, "stash@{0}");
+        assert!(snap_stashed.stashes[0].message.contains("临时保存"));
+        assert!(!clone_a.join("local_draft.txt").exists());
+
+        // Stashing on a clean working tree should return a clear error.
+        assert!(GitClient::stash_save(&clone_a, None).is_err());
+
+        // Pop the stash back.
+        GitClient::stash_pop(&clone_a, None).expect("stash_pop should succeed");
+        assert!(GitClient::list_stashes(&clone_a).is_empty());
+        assert!(clone_a.join("local_draft.txt").is_file());
+        let restored_app = std::fs::read_to_string(clone_a.join("app.py")).unwrap();
+        assert!(restored_app.contains("line_10 = 'local_edit'"));
+
+        // Verify stash_drop removes a stash entry cleanly.
+        GitClient::stash_save(&clone_a, Some("待丢弃储藏")).unwrap();
+        assert_eq!(GitClient::list_stashes(&clone_a).len(), 1);
+        GitClient::stash_drop(&clone_a, "stash@{0}").expect("stash_drop should succeed");
+        assert!(GitClient::list_stashes(&clone_a).is_empty());
+
+        // Test same-line conflict safety: clone_b and clone_a both edit line 1 differently.
+        let b_conflict = b_content.replacen("line_1 = 'remote_update'", "line_1 = 'from_remote_conflict'", 1);
+        std::fs::write(clone_b.join("app.py"), &b_conflict).unwrap();
+        GitClient::stage_all(&clone_b).unwrap();
+        GitClient::commit(&clone_b, "remote conflict on line 1").unwrap();
+        GitClient::push(&clone_b).unwrap();
+
+        let a_conflict = b_content.replacen("line_1 = 'remote_update'", "line_1 = 'from_local_conflict'", 1);
+        std::fs::write(clone_a.join("app.py"), &a_conflict).unwrap();
+
+        let err = GitClient::pull_keep_local(&clone_a)
+            .expect_err("same-line conflict should return Err");
+        assert!(
+            err.contains("冲突"),
+            "expected conflict message, got: {err}"
+        );
+        // Zero data loss: stash entry must remain preserved in stash list!
+        let remaining_stashes = GitClient::list_stashes(&clone_a);
+        assert_eq!(
+            remaining_stashes.len(),
+            1,
+            "stash must be preserved on pop conflict"
+        );
+        assert!(remaining_stashes[0].message.contains("litepy-autostash"));
     }
 }
