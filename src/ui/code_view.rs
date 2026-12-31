@@ -2,13 +2,16 @@ use eframe::egui::{
     self, Align, Align2, Color32, FontId, Id, Margin, Order, Pos2, Rect, RichText, Rounding,
     ScrollArea, Sense, Stroke, Vec2,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::editor::{normalize_path, DocumentTab, EditorState, SyntaxHighlighter};
 use crate::intel::CodeIntel;
-use crate::types::{CompletionItem, DebugState, DefinitionLocation, HoverInfo, SymbolKind};
+use crate::types::{
+    CompletionItem, DebugState, DefinitionLocation, Diagnostic, DiagnosticSeverity, GutterDiffKind,
+    HoverInfo, SymbolKind,
+};
 use crate::ui::icons::{self, Icon, MascotMood};
 use crate::ui::theme::{self, ThemePalette};
 
@@ -93,6 +96,7 @@ pub enum CodeViewAction {
     BufferEdited { file: Option<PathBuf>, tab_idx: usize },
     ReloadExternalTab(usize),
     KeepLocalExternalTab(usize),
+    OpenSymbolOutline,
     ShowToast(String),
     SaveActive,
     OpenFolder,
@@ -106,6 +110,8 @@ pub fn show(
     highlighter: &SyntaxHighlighter,
     intel: &mut CodeIntel,
     workspace_root: Option<&Path>,
+    diagnostics: &[Diagnostic],
+    gutter_diff: &BTreeMap<usize, GutterDiffKind>,
     debug_state: &DebugState,
     font_size: f32,
     tab_size: usize,
@@ -186,8 +192,10 @@ pub fn show(
         return actions;
     }
 
-    // Slim 24px Breadcrumb Bar (relative path segments + enclosing symbol)
-    show_breadcrumb_bar(ui, &editor.tabs[active_idx], workspace_root, intel, pal);
+    // Slim 24px Breadcrumb Bar (relative path segments + clickable enclosing symbol)
+    if show_breadcrumb_bar(ui, &editor.tabs[active_idx], workspace_root, intel, pal) {
+        actions.push(CodeViewAction::OpenSymbolOutline);
+    }
 
     // Inline warning banner if dirty file was modified externally on disk
     if editor.tabs[active_idx].external_change_detected {
@@ -242,7 +250,18 @@ pub fn show(
     let can_undo_redo =
         !modals_blocking_hover && (editor_focused || !ui.ctx().wants_keyboard_input());
 
-    let (ctrl_z, ctrl_y, ctrl_s, ctrl_slash, ctrl_space, shift_tab) = if !modals_blocking_hover {
+    let (
+        ctrl_z,
+        ctrl_y,
+        ctrl_s,
+        ctrl_slash,
+        ctrl_space,
+        shift_tab,
+        alt_up,
+        alt_down,
+        shift_alt_down,
+        ctrl_shift_k,
+    ) = if !modals_blocking_hover {
         ui.input(|i| {
             let z = i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::Z);
             let y = (i.modifiers.ctrl && i.key_pressed(egui::Key::Y))
@@ -251,10 +270,26 @@ pub fn show(
             let slash = i.modifiers.ctrl && i.key_pressed(egui::Key::Slash);
             let space = i.modifiers.ctrl && i.key_pressed(egui::Key::Space);
             let stab = i.modifiers.shift && i.key_pressed(egui::Key::Tab);
-            (z, y, s, slash, space, stab)
+            let a_up = i.modifiers.alt
+                && !i.modifiers.shift
+                && !i.modifiers.ctrl
+                && i.key_pressed(egui::Key::ArrowUp);
+            let a_dn = i.modifiers.alt
+                && !i.modifiers.shift
+                && !i.modifiers.ctrl
+                && i.key_pressed(egui::Key::ArrowDown);
+            let sa_dn = i.modifiers.alt
+                && i.modifiers.shift
+                && !i.modifiers.ctrl
+                && i.key_pressed(egui::Key::ArrowDown);
+            let csk =
+                i.modifiers.ctrl && i.modifiers.shift && !i.modifiers.alt && i.key_pressed(egui::Key::K);
+            (z, y, s, slash, space, stab, a_up, a_dn, sa_dn, csk)
         })
     } else {
-        (false, false, false, false, false, false)
+        (
+            false, false, false, false, false, false, false, false, false, false,
+        )
     };
 
     if ctrl_s {
@@ -374,6 +409,89 @@ pub fn show(
                 i.consume_key(egui::Modifiers::CTRL, egui::Key::Slash);
             });
             doc.toggle_line_comment(sel_start_line, sel_end_line);
+            state.autocomplete = None;
+            state.last_autocomplete_rect = None;
+            actions.push(CodeViewAction::BufferEdited {
+                file: doc.path.clone(),
+                tab_idx: active_idx,
+            });
+        } else if alt_up {
+            ui.input_mut(|i| {
+                i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowUp);
+            });
+            if let Some((new_start, new_end)) = doc.move_lines_up(sel_start_line, sel_end_line) {
+                let start_idx = doc.char_index_for_line(new_start);
+                if new_end > new_start {
+                    let end_idx = line_end_char_index(&doc.content, new_end);
+                    set_editor_selection(ui.ctx(), editor_id, start_idx, end_idx);
+                } else {
+                    state.pending_cursor_char_idx = Some(start_idx);
+                }
+                doc.cursor_line = new_start;
+                state.pending_scroll_to_line = Some(new_start);
+                state.autocomplete = None;
+                state.last_autocomplete_rect = None;
+                actions.push(CodeViewAction::BufferEdited {
+                    file: doc.path.clone(),
+                    tab_idx: active_idx,
+                });
+            }
+        } else if alt_down {
+            ui.input_mut(|i| {
+                i.consume_key(egui::Modifiers::ALT, egui::Key::ArrowDown);
+            });
+            if let Some((new_start, new_end)) = doc.move_lines_down(sel_start_line, sel_end_line) {
+                let start_idx = doc.char_index_for_line(new_start);
+                if new_end > new_start {
+                    let end_idx = line_end_char_index(&doc.content, new_end);
+                    set_editor_selection(ui.ctx(), editor_id, start_idx, end_idx);
+                } else {
+                    state.pending_cursor_char_idx = Some(start_idx);
+                }
+                doc.cursor_line = new_start;
+                state.pending_scroll_to_line = Some(new_start);
+                state.autocomplete = None;
+                state.last_autocomplete_rect = None;
+                actions.push(CodeViewAction::BufferEdited {
+                    file: doc.path.clone(),
+                    tab_idx: active_idx,
+                });
+            }
+        } else if shift_alt_down {
+            ui.input_mut(|i| {
+                i.consume_key(
+                    egui::Modifiers::ALT | egui::Modifiers::SHIFT,
+                    egui::Key::ArrowDown,
+                );
+            });
+            let (new_start, new_end) = doc.duplicate_lines(sel_start_line, sel_end_line);
+            let start_idx = doc.char_index_for_line(new_start);
+            if new_end > new_start {
+                let end_idx = line_end_char_index(&doc.content, new_end);
+                set_editor_selection(ui.ctx(), editor_id, start_idx, end_idx);
+            } else {
+                state.pending_cursor_char_idx = Some(start_idx);
+            }
+            doc.cursor_line = new_start;
+            state.pending_scroll_to_line = Some(new_start);
+            state.autocomplete = None;
+            state.last_autocomplete_rect = None;
+            actions.push(CodeViewAction::BufferEdited {
+                file: doc.path.clone(),
+                tab_idx: active_idx,
+            });
+        } else if ctrl_shift_k {
+            ui.input_mut(|i| {
+                i.consume_key(
+                    egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+                    egui::Key::K,
+                );
+            });
+            let target_line = doc.delete_lines(sel_start_line, sel_end_line);
+            let target_idx = doc.char_index_for_line(target_line);
+            doc.cursor_line = target_line;
+            state.pending_cursor_char_idx = Some(target_idx);
+            state.pending_scroll_to_line = Some(target_line);
             state.autocomplete = None;
             state.last_autocomplete_rect = None;
             actions.push(CodeViewAction::BufferEdited {
@@ -544,6 +662,20 @@ pub fn show(
     };
 
     let mut hover_to_render: Option<(HoverInfo, Pos2)> = None;
+    let mut diag_hover_to_render: Option<(Diagnostic, Pos2)> = None;
+    let diag_lines: HashMap<usize, DiagnosticSeverity> = {
+        let mut m = HashMap::new();
+        for d in diagnostics {
+            m.entry(d.line)
+                .and_modify(|sev| {
+                    if d.severity == DiagnosticSeverity::Error {
+                        *sev = DiagnosticSeverity::Error;
+                    }
+                })
+                .or_insert(d.severity);
+        }
+        m
+    };
 
     egui::Frame::none()
         .fill(pal.bg_editor)
@@ -640,11 +772,63 @@ pub fn show(
 
                             let num_color = if paused_line == Some(line_num) {
                                 pal.debug_arrow
+                            } else if diag_lines.get(&line_num) == Some(&DiagnosticSeverity::Error) {
+                                pal.danger
                             } else if doc.cursor_line == line_num {
                                 pal.accent
                             } else {
                                 pal.text_muted
                             };
+
+                            if let Some(&sev) = diag_lines.get(&line_num) {
+                                if !breakpoints_map.contains_key(&line_num)
+                                    && paused_line != Some(line_num)
+                                {
+                                    let dot_c = if sev == DiagnosticSeverity::Error {
+                                        pal.danger
+                                    } else {
+                                        pal.warning
+                                    };
+                                    painter.circle_filled(
+                                        Pos2::new(gutter_rect.left() + 12.0, y + row_height * 0.5),
+                                        3.2,
+                                        dot_c,
+                                    );
+                                }
+                            }
+
+                            // Crisp 2.5px vertical Git Gutter Diff indicator along the right edge
+                            if let Some(&diff_kind) = gutter_diff.get(&line_num) {
+                                match diff_kind {
+                                    GutterDiffKind::Added => {
+                                        let bar = Rect::from_min_max(
+                                            Pos2::new(gutter_rect.right() - 4.0, y + 1.0),
+                                            Pos2::new(gutter_rect.right() - 1.5, y + lh - 1.0),
+                                        );
+                                        painter.rect_filled(bar, Rounding::same(1.0), pal.success);
+                                    }
+                                    GutterDiffKind::Modified => {
+                                        let bar = Rect::from_min_max(
+                                            Pos2::new(gutter_rect.right() - 4.0, y + 1.0),
+                                            Pos2::new(gutter_rect.right() - 1.5, y + lh - 1.0),
+                                        );
+                                        painter.rect_filled(bar, Rounding::same(1.0), pal.warning);
+                                    }
+                                    GutterDiffKind::Deleted => {
+                                        let ty = y + lh - 2.0;
+                                        let tx = gutter_rect.right() - 1.5;
+                                        painter.add(egui::Shape::convex_polygon(
+                                            vec![
+                                                Pos2::new(tx - 5.0, ty),
+                                                Pos2::new(tx, ty - 3.5),
+                                                Pos2::new(tx, ty + 3.5),
+                                            ],
+                                            pal.danger,
+                                            Stroke::NONE,
+                                        ));
+                                    }
+                                }
+                            }
 
                             painter.text(
                                 Pos2::new(gutter_rect.right() - 10.0, y + row_height * 0.5),
@@ -973,6 +1157,60 @@ pub fn show(
                                     }
                                 }
 
+                                // Wavy coral-red squiggly underlines for live Python syntax diagnostics
+                                for diag in diagnostics {
+                                    if diag.line == 0 || diag.line > line_count {
+                                        continue;
+                                    }
+                                    let line_start = doc.char_index_for_line(diag.line);
+                                    let line_text = doc
+                                        .content
+                                        .split('\n')
+                                        .nth(diag.line - 1)
+                                        .unwrap_or("");
+                                    let line_chars = line_text.chars().count();
+                                    let (start_col, end_col) = if diag.end_col > diag.col {
+                                        (
+                                            diag.col.min(line_chars),
+                                            diag.end_col.min(line_chars.max(1)),
+                                        )
+                                    } else {
+                                        let lead = line_text
+                                            .chars()
+                                            .take_while(|c| c.is_whitespace())
+                                            .count();
+                                        let end = line_text.trim_end().chars().count();
+                                        if end > lead {
+                                            (lead, end)
+                                        } else {
+                                            (0, line_chars.max(1))
+                                        }
+                                    };
+                                    let r0 = output.galley.pos_from_ccursor(
+                                        egui::text::CCursor::new(line_start + start_col),
+                                    );
+                                    let r1 = output.galley.pos_from_ccursor(
+                                        egui::text::CCursor::new(
+                                            line_start + end_col.max(start_col + 1),
+                                        ),
+                                    );
+                                    let x0 = output.galley_pos.x + r0.min.x;
+                                    let x1 = if (r1.min.y - r0.min.y).abs() < 2.0
+                                        && r1.min.x > r0.min.x + 2.0
+                                    {
+                                        output.galley_pos.x + r1.min.x
+                                    } else {
+                                        x0 + (font_size * 0.62 * 3.0).max(16.0)
+                                    };
+                                    let wave_y = output.galley_pos.y + r0.max.y - 1.5;
+                                    let wave_col = if diag.severity == DiagnosticSeverity::Error {
+                                        pal.danger
+                                    } else {
+                                        pal.warning
+                                    };
+                                    draw_wavy_underline(ui.painter(), x0, x1, wave_y, wave_col);
+                                }
+
                                 // Ctrl+Click Go-to-Definition & Hover Tooltip resolution
                                 let hover_blocked = modals_blocking_hover
                                     || state.tab_context_menu.is_some()
@@ -1002,6 +1240,18 @@ pub fn show(
                                                 &doc.content,
                                                 cursor.ccursor.index,
                                             );
+                                            if let Some(d) = diagnostics
+                                                .iter()
+                                                .find(|d| d.line == h_line)
+                                            {
+                                                let caret_r = output
+                                                    .galley
+                                                    .pos_from_ccursor(cursor.ccursor);
+                                                diag_hover_to_render = Some((
+                                                    d.clone(),
+                                                    output.galley_pos + caret_r.min.to_vec2(),
+                                                ));
+                                            }
 
                                             if let Some(tok) =
                                                 CodeIntel::token_at(&doc.content, h_line, h_col)
@@ -1179,9 +1429,20 @@ pub fn show(
         }
     } else if let Some((info, anchor)) = hover_to_render {
         state.last_autocomplete_rect = None;
+        let line_diag = diag_hover_to_render.as_ref().map(|(d, _)| d);
         state.last_hover_card_rect = Some(show_hover_tooltip_card(
             ui.ctx(),
             &info,
+            line_diag,
+            anchor,
+            row_height,
+            pal,
+        ));
+    } else if let Some((diag, anchor)) = diag_hover_to_render {
+        state.last_autocomplete_rect = None;
+        state.last_hover_card_rect = Some(show_diagnostic_hover_card(
+            ui.ctx(),
+            &diag,
             anchor,
             row_height,
             pal,
@@ -1199,6 +1460,52 @@ fn char_to_byte_index(s: &str, char_idx: usize) -> usize {
         .nth(char_idx)
         .map(|(b, _)| b)
         .unwrap_or(s.len())
+}
+
+fn line_end_char_index(content: &str, line_1based: usize) -> usize {
+    let mut cur_line = 1usize;
+    for (idx, ch) in content.chars().enumerate() {
+        if ch == '\n' {
+            if cur_line == line_1based {
+                return idx;
+            }
+            cur_line += 1;
+        }
+    }
+    content.chars().count()
+}
+
+fn set_editor_selection(ctx: &egui::Context, editor_id: Id, start_char: usize, end_char: usize) {
+    if let Some(mut text_state) = egui::TextEdit::load_state(ctx, editor_id) {
+        text_state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(start_char),
+                egui::text::CCursor::new(end_char),
+            )));
+        text_state.store(ctx, editor_id);
+    }
+}
+
+fn draw_wavy_underline(painter: &egui::Painter, x0: f32, x1: f32, base_y: f32, color: Color32) {
+    let end_x = x1.max(x0 + 8.0);
+    let step = 3.5_f32;
+    let amp = 1.8_f32;
+    let mut pts = Vec::new();
+    let mut x = x0;
+    let mut up = true;
+    while x < end_x {
+        pts.push(Pos2::new(x, if up { base_y - amp } else { base_y + amp }));
+        x += step;
+        up = !up;
+    }
+    pts.push(Pos2::new(
+        end_x,
+        if up { base_y - amp } else { base_y + amp },
+    ));
+    if pts.len() >= 2 {
+        painter.add(egui::Shape::line(pts, Stroke::new(1.3_f32, color)));
+    }
 }
 
 fn apply_completion_to_doc(
@@ -1404,13 +1711,15 @@ fn symbol_kind_colors(kind: SymbolKind, pal: &ThemePalette) -> (Color32, Color32
 fn show_hover_tooltip_card(
     ctx: &egui::Context,
     info: &HoverInfo,
+    line_diag: Option<&Diagnostic>,
     anchor: Pos2,
     row_height: f32,
     pal: &ThemePalette,
 ) -> Rect {
     let screen = ctx.screen_rect();
     let max_w = 420.0_f32.min(screen.width() - 24.0).max(240.0);
-    let est_h = if info.docs.is_some() { 132.0 } else { 78.0 };
+    let est_h = if info.docs.is_some() { 132.0 } else { 78.0 }
+        + if line_diag.is_some() { 44.0 } else { 0.0 };
     let x = anchor.x.clamp(12.0, (screen.right() - max_w - 12.0).max(12.0));
     let y = if anchor.y - est_h - 10.0 > screen.top() + 46.0 {
         anchor.y - est_h - 8.0
@@ -1439,6 +1748,28 @@ fn show_hover_tooltip_card(
                 .show(ui, |ui| {
                     ui.set_max_width(max_w - 24.0);
                     ui.spacing_mut().item_spacing.y = 7.0;
+
+                    if let Some(diag) = line_diag {
+                        let (dfg, dbg) = if diag.severity == DiagnosticSeverity::Error {
+                            (pal.danger, pal.diff_del_bg)
+                        } else {
+                            (pal.warning, pal.folder_soft)
+                        };
+                        egui::Frame::none()
+                            .fill(dbg)
+                            .stroke(Stroke::new(1.0_f32, dfg.gamma_multiply(0.45)))
+                            .rounding(Rounding::same(8.0))
+                            .inner_margin(Margin::symmetric(8.0, 5.0))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    RichText::new(&diag.message)
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(dfg),
+                                );
+                            });
+                    }
 
                     // Header row: kind badge pill + monospace signature
                     ui.horizontal_wrapped(|ui| {
@@ -1548,6 +1879,61 @@ fn show_hover_tooltip_card(
                 });
         });
 
+    resp.response.rect
+}
+
+fn show_diagnostic_hover_card(
+    ctx: &egui::Context,
+    diag: &Diagnostic,
+    anchor: Pos2,
+    row_height: f32,
+    pal: &ThemePalette,
+) -> Rect {
+    let screen = ctx.screen_rect();
+    let max_w = 400.0_f32.min(screen.width() - 24.0).max(220.0);
+    let est_h = 64.0;
+    let x = anchor.x.clamp(12.0, (screen.right() - max_w - 12.0).max(12.0));
+    let y = if anchor.y - est_h - 8.0 > screen.top() + 46.0 {
+        anchor.y - est_h - 6.0
+    } else {
+        (anchor.y + row_height + 6.0).min((screen.bottom() - est_h - 12.0).max(12.0))
+    };
+    let (sev_label, sev_fg, sev_bg) = if diag.severity == DiagnosticSeverity::Error {
+        ("语法错误", pal.danger, pal.diff_del_bg)
+    } else {
+        ("警告", pal.warning, pal.folder_soft)
+    };
+
+    let resp = egui::Area::new(Id::new("litepy_diag_hover_card"))
+        .order(Order::Tooltip)
+        .interactable(false)
+        .fixed_pos(Pos2::new(x, y))
+        .show(ctx, |ui| {
+            egui::Frame::none()
+                .fill(pal.bg_panel)
+                .stroke(Stroke::new(1.5_f32, sev_fg.gamma_multiply(0.6)))
+                .rounding(Rounding::same(12.0))
+                .shadow(egui::Shadow {
+                    offset: egui::vec2(0.0, 8.0),
+                    blur: 20.0,
+                    spread: 0.0,
+                    color: Color32::from_black_alpha(if pal.is_dark { 130 } else { 38 }),
+                })
+                .inner_margin(Margin::symmetric(11.0, 8.0))
+                .show(ui, |ui| {
+                    ui.set_max_width(max_w - 22.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 7.0;
+                        theme::badge(ui, sev_label, sev_fg, sev_bg);
+                        ui.label(
+                            RichText::new(&diag.message)
+                                .monospace()
+                                .size(11.5)
+                                .color(pal.text_primary),
+                        );
+                    });
+                });
+        });
     resp.response.rect
 }
 
@@ -1928,7 +2314,8 @@ fn show_breadcrumb_bar(
     workspace_root: Option<&Path>,
     intel: &CodeIntel,
     pal: &ThemePalette,
-) {
+) -> bool {
+    let mut open_outline = false;
     let mut folder_segments: Vec<String> = Vec::new();
     let file_name = if let Some(path) = &doc.path {
         let norm_path = normalize_path(path);
@@ -2003,30 +2390,75 @@ fn show_breadcrumb_bar(
             theme::paint_galley_left_centered(&painter, x, cy, fn_g, pal.text_primary);
             x += fn_w + 6.0;
 
-            if let Some((kind, sym_name)) = enclosing {
-                let sg = ui.fonts(|f| {
-                    f.layout_no_wrap("›".to_string(), FontId::proportional(11.5), sep_color)
-                });
-                let sw = sg.size().x;
-                theme::paint_galley_left_centered(&painter, x, cy, sg, sep_color);
-                x += sw + 6.0;
+            let sg = ui.fonts(|f| {
+                f.layout_no_wrap("›".to_string(), FontId::proportional(11.5), sep_color)
+            });
+            let sw = sg.size().x;
+            theme::paint_galley_left_centered(&painter, x, cy, sg, sep_color);
+            x += sw + 6.0;
 
+            if let Some((kind, sym_name)) = enclosing {
                 let (k_fg, k_bg) = symbol_kind_colors(kind, pal);
                 let badge_g = ui.fonts(|f| {
                     f.layout_no_wrap(kind.badge().to_string(), FontId::monospace(9.5), k_fg)
                 });
-                let bw = (badge_g.size().x + 8.0).ceil();
-                let br = Rect::from_center_size(Pos2::new(x + bw * 0.5, cy), Vec2::new(bw, 16.0));
-                painter.rect_filled(br, Rounding::same(5.0), k_bg);
-                theme::paint_galley_centered(&painter, br.center(), badge_g, k_fg);
-                x = br.right() + 5.0;
-
                 let sym_g = ui.fonts(|f| {
                     f.layout_no_wrap(sym_name, FontId::monospace(11.0), k_fg)
                 });
-                theme::paint_galley_left_centered(&painter, x, cy, sym_g, k_fg);
+                let bw = (badge_g.size().x + 8.0).ceil();
+                let pill_w = (bw + 5.0 + sym_g.size().x + 10.0).min((bar_r.right() - x).max(24.0));
+                let pill_r = Rect::from_min_max(
+                    Pos2::new(x - 3.0, bar_r.top() + 3.0),
+                    Pos2::new((x - 3.0 + pill_w).min(bar_r.right()), bar_r.bottom() - 3.0),
+                );
+                let p_resp = ui.interact(
+                    pill_r,
+                    ui.id().with("breadcrumb_symbol_outline_btn"),
+                    Sense::click(),
+                );
+                if p_resp.hovered() {
+                    painter.rect_filled(pill_r, Rounding::same(6.0), pal.bg_hover);
+                }
+
+                let br = Rect::from_center_size(Pos2::new(x + bw * 0.5, cy), Vec2::new(bw, 16.0));
+                painter.rect_filled(br, Rounding::same(5.0), k_bg);
+                theme::paint_galley_centered(&painter, br.center(), badge_g, k_fg);
+                theme::paint_galley_left_centered(&painter, br.right() + 5.0, cy, sym_g, k_fg);
+
+                if p_resp
+                    .on_hover_text("点击打开文件符号大纲 (Ctrl+Shift+O)")
+                    .clicked()
+                {
+                    open_outline = true;
+                }
+            } else {
+                let outline_g = ui.fonts(|f| {
+                    f.layout_no_wrap("符号大纲 ▾".to_string(), FontId::proportional(10.5), pal.text_muted)
+                });
+                let ow = (outline_g.size().x + 10.0).ceil();
+                let pill_r = Rect::from_min_max(
+                    Pos2::new(x, bar_r.top() + 3.0),
+                    Pos2::new((x + ow).min(bar_r.right()), bar_r.bottom() - 3.0),
+                );
+                let p_resp = ui.interact(
+                    pill_r,
+                    ui.id().with("breadcrumb_symbol_outline_btn"),
+                    Sense::click(),
+                );
+                if p_resp.hovered() {
+                    painter.rect_filled(pill_r, Rounding::same(6.0), pal.bg_hover);
+                }
+                theme::paint_galley_centered(&painter, pill_r.center(), outline_g, pal.text_muted);
+                if p_resp
+                    .on_hover_text("点击打开文件符号大纲 (Ctrl+Shift+O)")
+                    .clicked()
+                {
+                    open_outline = true;
+                }
             }
         });
+
+    open_outline
 }
 
 fn show_external_change_banner(

@@ -46,6 +46,7 @@ pub struct AppSettings {
     pub tab_size: usize,
     pub run_args: String,
     pub load_dotenv: bool,
+    pub trim_trailing_whitespace: bool,
 }
 
 impl Default for AppSettings {
@@ -57,6 +58,7 @@ impl Default for AppSettings {
             tab_size: 4,
             run_args: String::new(),
             load_dotenv: true,
+            trim_trailing_whitespace: true,
         }
     }
 }
@@ -372,6 +374,40 @@ pub struct CompletionItem {
     pub kind: SymbolKind,
     pub detail: String,
     pub insert_text: String,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiagnosticSeverity {
+    Error,
+    Warning,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Diagnostic {
+    pub file: PathBuf,
+    pub line: usize,    // 1-based
+    pub col: usize,     // 0-based char column
+    pub end_col: usize, // 0-based char column (exclusive, >= col + 1 when known)
+    pub severity: DiagnosticSeverity,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileSymbol {
+    pub name: String,
+    pub detail: String,
+    pub kind: SymbolKind,
+    pub line: usize, // 1-based
+    pub col: usize,  // 0-based char column
+    pub parent: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GutterDiffKind {
+    Added,
+    Modified,
+    Deleted,
 }
 
 /// Returns the current process resident memory usage (Working Set) in megabytes (MiB).

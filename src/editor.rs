@@ -827,6 +827,153 @@ impl DocumentTab {
             _ => None,
         }
     }
+
+    /// Moves the inclusive 1-based line block `[start_line_1based..=end_line_1based]` up by 1 line.
+    /// Records an undo snapshot and returns `Some((new_start, new_end))` if moved, or `None` if already at line 1.
+    pub fn move_lines_up(
+        &mut self,
+        start_line_1based: usize,
+        end_line_1based: usize,
+    ) -> Option<(usize, usize)> {
+        let mut lines: Vec<String> = self.content.split('\n').map(String::from).collect();
+        if lines.len() < 2 {
+            return None;
+        }
+        let lo_1 = start_line_1based.min(end_line_1based).max(1);
+        let hi_1 = start_line_1based
+            .max(end_line_1based)
+            .max(1)
+            .min(lines.len());
+        if lo_1 <= 1 || lo_1 > hi_1 {
+            return None;
+        }
+        let lo = lo_1 - 1;
+        let hi = hi_1 - 1;
+
+        let previous = self.content.clone();
+        let above = lines.remove(lo - 1);
+        lines.insert(hi, above);
+        self.content = lines.join("\n");
+        self.push_undo(previous);
+        Some((lo_1 - 1, hi_1 - 1))
+    }
+
+    /// Moves the inclusive 1-based line block `[start_line_1based..=end_line_1based]` down by 1 line.
+    /// Records an undo snapshot and returns `Some((new_start, new_end))` if moved, or `None` if already at the last line.
+    pub fn move_lines_down(
+        &mut self,
+        start_line_1based: usize,
+        end_line_1based: usize,
+    ) -> Option<(usize, usize)> {
+        let mut lines: Vec<String> = self.content.split('\n').map(String::from).collect();
+        if lines.len() < 2 {
+            return None;
+        }
+        let lo_1 = start_line_1based.min(end_line_1based).max(1);
+        let hi_1 = start_line_1based
+            .max(end_line_1based)
+            .max(1)
+            .min(lines.len());
+        if hi_1 >= lines.len() || lo_1 > hi_1 {
+            return None;
+        }
+        let lo = lo_1 - 1;
+        let hi = hi_1 - 1;
+
+        let previous = self.content.clone();
+        let below = lines.remove(hi + 1);
+        lines.insert(lo, below);
+        self.content = lines.join("\n");
+        self.push_undo(previous);
+        Some((lo_1 + 1, hi_1 + 1))
+    }
+
+    /// Duplicates the inclusive 1-based line block `[start_line_1based..=end_line_1based]`
+    /// immediately below `end_line_1based`. Records an undo snapshot and returns `(new_start, new_end)`.
+    pub fn duplicate_lines(
+        &mut self,
+        start_line_1based: usize,
+        end_line_1based: usize,
+    ) -> (usize, usize) {
+        let mut lines: Vec<String> = self.content.split('\n').map(String::from).collect();
+        if lines.is_empty() {
+            return (1, 1);
+        }
+        let lo_1 = start_line_1based.min(end_line_1based).max(1).min(lines.len());
+        let hi_1 = start_line_1based
+            .max(end_line_1based)
+            .max(1)
+            .min(lines.len());
+        let lo = lo_1 - 1;
+        let hi = hi_1 - 1;
+        let count = hi - lo + 1;
+
+        let previous = self.content.clone();
+        let block: Vec<String> = lines[lo..=hi].to_vec();
+        lines.splice((hi + 1)..(hi + 1), block);
+        self.content = lines.join("\n");
+        self.push_undo(previous);
+        (hi_1 + 1, hi_1 + count)
+    }
+
+    /// Deletes the inclusive 1-based line block `[start_line_1based..=end_line_1based]`.
+    /// Preserves at least one empty line if all lines are deleted, records an undo snapshot,
+    /// and returns the clamped 1-based line number for cursor placement.
+    pub fn delete_lines(&mut self, start_line_1based: usize, end_line_1based: usize) -> usize {
+        let mut lines: Vec<String> = self.content.split('\n').map(String::from).collect();
+        if lines.is_empty() {
+            return 1;
+        }
+        let lo_1 = start_line_1based.min(end_line_1based).max(1).min(lines.len());
+        let hi_1 = start_line_1based
+            .max(end_line_1based)
+            .max(1)
+            .min(lines.len());
+        let lo = lo_1 - 1;
+        let hi = hi_1 - 1;
+
+        let previous = self.content.clone();
+        lines.drain(lo..=hi);
+        let updated = if lines.is_empty() {
+            String::new()
+        } else {
+            lines.join("\n")
+        };
+
+        if updated != self.content {
+            self.content = updated;
+            self.push_undo(previous);
+        }
+
+        let new_line_count = self.line_count();
+        lo_1.min(new_line_count).max(1)
+    }
+
+    /// Strips trailing spaces (`' '`) and tabs (`'\t'`) from every line in `self.content`.
+    /// Records an undo snapshot and returns `true` if any characters were removed.
+    pub fn trim_trailing_whitespace(&mut self) -> bool {
+        let mut changed = false;
+        let cleaned: Vec<&str> = self
+            .content
+            .split('\n')
+            .map(|line| {
+                let trimmed = line.trim_end_matches([' ', '\t']);
+                if trimmed.len() != line.len() {
+                    changed = true;
+                }
+                trimmed
+            })
+            .collect();
+
+        if !changed {
+            return false;
+        }
+
+        let updated = cleaned.join("\n");
+        let previous = std::mem::replace(&mut self.content, updated);
+        self.push_undo(previous);
+        true
+    }
 }
 
 fn strip_inline_hash_comment(line: &str) -> &str {
@@ -2365,5 +2512,54 @@ mod tests {
         // Bracket inside string literal returns None.
         let quote_bracket = code.find("\")\"").unwrap() + 1;
         assert_eq!(DocumentTab::find_matching_bracket(code, quote_bracket), None);
+    }
+
+    #[test]
+    fn test_pro_line_editing_and_trim_trailing_whitespace() {
+        let mut doc = DocumentTab::new_untitled("lines.py");
+        doc.content = "line1\nline2\nline3\nline4".to_string();
+
+        // Boundary: moving line 1 up or last line down is a no-op.
+        assert_eq!(doc.move_lines_up(1, 1), None);
+        assert_eq!(doc.move_lines_down(4, 4), None);
+
+        // Single line move up & down.
+        assert_eq!(doc.move_lines_up(2, 2), Some((1, 1)));
+        assert_eq!(doc.content, "line2\nline1\nline3\nline4");
+        assert!(doc.can_undo());
+
+        assert_eq!(doc.move_lines_down(1, 2), Some((2, 3)));
+        assert_eq!(doc.content, "line3\nline2\nline1\nline4");
+
+        // Multi-line move up & boundary.
+        assert_eq!(doc.move_lines_up(2, 3), Some((1, 2)));
+        assert_eq!(doc.content, "line2\nline1\nline3\nline4");
+        assert_eq!(doc.move_lines_up(1, 2), None);
+
+        // Duplicate single line & multi-line block.
+        assert_eq!(doc.duplicate_lines(1, 1), (2, 2));
+        assert_eq!(doc.content, "line2\nline2\nline1\nline3\nline4");
+        assert_eq!(doc.duplicate_lines(3, 4), (5, 6));
+        assert_eq!(doc.content, "line2\nline2\nline1\nline3\nline1\nline3\nline4");
+
+        // Delete middle lines & clamp cursor on tail deletion.
+        assert_eq!(doc.delete_lines(2, 4), 2);
+        assert_eq!(doc.content, "line2\nline1\nline3\nline4");
+        assert_eq!(doc.delete_lines(4, 4), 3);
+        assert_eq!(doc.content, "line2\nline1\nline3");
+
+        // Deleting all lines leaves empty string and line 1.
+        assert_eq!(doc.delete_lines(1, 3), 1);
+        assert_eq!(doc.content, "");
+        assert!(doc.undo());
+        assert_eq!(doc.content, "line2\nline1\nline3");
+
+        // Trim trailing spaces and tabs, preserving leading indentation.
+        doc.content = "    def foo():   \n\treturn 1\t \nplain\n".to_string();
+        assert!(doc.trim_trailing_whitespace());
+        assert_eq!(doc.content, "    def foo():\n\treturn 1\nplain\n");
+        assert!(!doc.trim_trailing_whitespace());
+        assert!(doc.undo());
+        assert_eq!(doc.content, "    def foo():   \n\treturn 1\t \nplain\n");
     }
 }

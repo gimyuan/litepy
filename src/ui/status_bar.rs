@@ -11,6 +11,7 @@ use crate::ui::theme::{self, ThemePalette};
 pub enum StatusBarAction {
     OpenGitSidebar,
     ToggleDebugPanel,
+    OpenProblemsTab,
     OpenSettings,
     ToggleWordWrap,
     ToggleLineEnding,
@@ -21,6 +22,8 @@ pub struct StatusBarInfo<'a> {
     pub debug_state: &'a DebugState,
     pub script_running: bool,
     pub mascot_mood: MascotMood,
+    pub diagnostic_errors: usize,
+    pub diagnostic_warnings: usize,
     pub cursor_line: usize,
     pub cursor_col: usize,
     pub active_file_encoding: &'a str,
@@ -197,6 +200,53 @@ pub fn show(
         );
         if dbg_resp.on_hover_text("展开 / 收起底部调试面板").clicked() {
             action = Some(StatusBarAction::ToggleDebugPanel);
+        }
+
+        // Left Pill 3: Clickable Live Python Diagnostics pill (`0 问题` / `N 错误`)
+        let (diag_label, diag_fg, diag_bg) = if info.diagnostic_errors > 0 {
+            (
+                format!("{} 错误", info.diagnostic_errors),
+                pal.danger,
+                pal.diff_del_bg,
+            )
+        } else if info.diagnostic_warnings > 0 {
+            (
+                format!("{} 警告", info.diagnostic_warnings),
+                pal.warning,
+                pal.folder_soft,
+            )
+        } else {
+            ("0 问题".to_string(), pal.success, pal.success_soft)
+        };
+        let diag_g = ui.fonts(|f| f.layout_no_wrap(diag_label, font.clone(), diag_fg));
+        let diag_w = (diag_g.size().x + 26.0).ceil();
+        let (diag_r, diag_resp) = ui.allocate_exact_size(Vec2::new(diag_w, chip_h), Sense::click());
+        ui.painter().rect_filled(
+            diag_r,
+            chip_r,
+            if diag_resp.hovered() {
+                pal.bg_hover
+            } else {
+                diag_bg
+            },
+        );
+        ui.painter().circle_filled(
+            Pos2::new(diag_r.left() + 10.0, diag_r.center().y),
+            3.2,
+            diag_fg,
+        );
+        theme::paint_galley_left_centered(
+            ui.painter(),
+            diag_r.left() + 18.0,
+            diag_r.center().y,
+            diag_g,
+            diag_fg,
+        );
+        if diag_resp
+            .on_hover_text("点击打开底部「问题」面板查看 Python 实时语法诊断")
+            .clicked()
+        {
+            action = Some(StatusBarAction::OpenProblemsTab);
         }
 
         // Optional transient status toast with painted center dot

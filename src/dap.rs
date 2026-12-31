@@ -228,6 +228,163 @@ fn load_dotenv_for_run(cwd: &Path, script: &Path) -> Vec<(String, String)> {
     Vec::new()
 }
 
+/// Known code/config file extensions accepted for compact `path:line` link detection
+/// even when the file cannot be stat'd directly.
+const KNOWN_LINK_EXTENSIONS: &[&str] = &[
+    ".py", ".rs", ".js", ".ts", ".jsx", ".tsx", ".toml", ".json", ".md", ".yaml", ".yml",
+];
+
+fn has_known_code_extension(path_str: &str) -> bool {
+    let lower = path_str.to_ascii_lowercase();
+    KNOWN_LINK_EXTENSIONS.iter().any(|ext| lower.ends_with(ext))
+}
+
+fn is_synthetic_python_filename(path_str: &str) -> bool {
+    let trimmed = path_str.trim();
+    trimmed.is_empty() || (trimmed.starts_with('<') && trimmed.ends_with('>'))
+}
+
+fn resolve_candidate_path(raw_path: &str, workspace_root: Option<&Path>) -> Option<PathBuf> {
+    let cleaned = raw_path.trim();
+    if is_synthetic_python_filename(cleaned) {
+        return None;
+    }
+    let candidate = PathBuf::from(cleaned);
+    if candidate.is_absolute() {
+        return Some(candidate);
+    }
+    if let Some(root) = workspace_root {
+        let joined = root.join(&candidate);
+        if joined.exists() {
+            return Some(joined);
+        }
+    }
+    Some(candidate)
+}
+
+/// Parse a console/terminal output line for a clickable Python traceback frame or compact
+/// `file:line[:col]` location.
+///
+/// Recognizes:
+/// - Python traceback frames: `File "F:\path\to\script.py", line 42, in main`
+///   (ignoring synthetic `<stdin>`, `<string>`, `<frozen ...>` names).
+/// - Compact `path/to/file.py:42` or `F:\dir\file.py:42:5` patterns (common in `pytest`,
+///   `ruff`, `mypy`, `rustc`, and stack logs) when the path exists on disk or ends with
+///   a known code extension (`.py`, `.rs`, `.js`, `.ts`, `.toml`, `.json`, `.md`, ...).
+///
+/// Relative paths are resolved against `workspace_root` when that joined path exists.
+pub fn parse_traceback_location(line: &str, workspace_root: Option<&Path>) -> Option<(PathBuf, usize)> {
+    // 1. Standard Python traceback: `File "<path>", line <num>`
+    if let Some(file_pos) = line.find("File \"") {
+        let after_quote = &line[file_pos + "File \"".len()..];
+        if let Some(end_quote) = after_quote.find('"') {
+            let raw_path = &after_quote[..end_quote];
+            let rest = &after_quote[end_quote + 1..];
+            if let Some(line_kw) = rest.find("line ") {
+                let num_start = &rest[line_kw + "line ".len()..];
+                let digits_len = num_start
+                    .bytes()
+                    .take_while(|b| b.is_ascii_digit())
+                    .count();
+                if digits_len > 0 {
+                    if let Ok(line_num) = num_start[..digits_len].parse::<usize>() {
+                        if line_num > 0 {
+                            if let Some(resolved) = resolve_candidate_path(raw_path, workspace_root) {
+                                return Some((resolved, line_num));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Compact `path:line` or `path:line:col` tokens
+    for raw_token in line.split_whitespace() {
+        let token = raw_token.trim_matches(|c: char| {
+            matches!(
+                c,
+                '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '"' | '\'' | ',' | ';'
+            )
+        });
+        // Skip URLs like `https://example.com:8080`
+        if token.contains("://") || token.is_empty() {
+            continue;
+        }
+        // Strip trailing punctuation like `:` in `file.py:42:`
+        let token = token.trim_end_matches(':');
+        if let Some((path_str, line_num)) = split_compact_path_and_line(token) {
+            if is_synthetic_python_filename(path_str) {
+                continue;
+            }
+            let raw_pb = PathBuf::from(path_str);
+            let exists_directly = raw_pb.is_file();
+            let joined_exists = workspace_root
+                .map(|root| !raw_pb.is_absolute() && root.join(&raw_pb).is_file())
+                .unwrap_or(false);
+
+            if exists_directly || joined_exists || has_known_code_extension(path_str) {
+                let resolved = if joined_exists {
+                    workspace_root.unwrap().join(&raw_pb)
+                } else {
+                    raw_pb
+                };
+                return Some((resolved, line_num));
+            }
+        }
+    }
+
+    None
+}
+
+/// Split `path:line` or `path:line:col` safely without mistaking a Windows drive prefix
+/// (`C:\...`) for the `:line` separator.
+fn split_compact_path_and_line(token: &str) -> Option<(&str, usize)> {
+    let bytes = token.as_bytes();
+    // Require at least `a:1`
+    if bytes.len() < 3 {
+        return None;
+    }
+
+    // Helper: check if colon at `idx` is a Windows drive separator (`X:\` or `X:/`)
+    let is_drive_colon = |idx: usize| -> bool {
+        idx == 1
+            && bytes[0].is_ascii_alphabetic()
+            && matches!(bytes.get(2), Some(b'\\') | Some(b'/'))
+    };
+
+    let last_colon = token.rfind(':')?;
+    if is_drive_colon(last_colon) {
+        return None;
+    }
+    let last_part = &token[last_colon + 1..];
+    if last_part.is_empty() || !last_part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let last_num = last_part.parse::<usize>().ok()?;
+
+    // Check if preceded by another `:digits` (`path:line:col`)
+    let before_last = &token[..last_colon];
+    if let Some(prev_colon) = before_last.rfind(':') {
+        if !is_drive_colon(prev_colon) {
+            let mid_part = &before_last[prev_colon + 1..];
+            if !mid_part.is_empty() && mid_part.bytes().all(|b| b.is_ascii_digit()) {
+                let line_num = mid_part.parse::<usize>().ok()?;
+                let path_part = &before_last[..prev_colon];
+                if !path_part.is_empty() && line_num > 0 {
+                    return Some((path_part, line_num));
+                }
+            }
+        }
+    }
+
+    if !before_last.is_empty() && last_num > 0 {
+        Some((before_last, last_num))
+    } else {
+        None
+    }
+}
+
 /// Encode a JSON value into a DAP wire message (`Content-Length: N\r\n\r\n<json>`).
 pub fn encode_dap_message(payload: &Value) -> Result<Vec<u8>, String> {
     let body = serde_json::to_vec(payload)
@@ -2558,5 +2715,79 @@ print('TOTAL:', total)
             stdout_buf.contains("TOTAL: 15"),
             "Expected TOTAL: 15 in stdout, got: {stdout_buf:?}"
         );
+    }
+
+    #[test]
+    fn test_parse_traceback_location() {
+        // 1. Windows drive-letter Python traceback
+        let win_tb = r#"  File "F:\proj\a.py", line 17, in run"#;
+        assert_eq!(
+            parse_traceback_location(win_tb, None),
+            Some((PathBuf::from(r"F:\proj\a.py"), 17))
+        );
+
+        // 2. Synthetic Python filenames must be ignored
+        assert_eq!(
+            parse_traceback_location(r#"  File "<string>", line 1, in <module>"#, None),
+            None
+        );
+        assert_eq!(
+            parse_traceback_location(r#"  File "<stdin>", line 3"#, None),
+            None
+        );
+        assert_eq!(
+            parse_traceback_location(r#"  File "<frozen importlib._bootstrap>", line 228"#, None),
+            None
+        );
+
+        // 3. Relative path resolved against workspace_root when file exists
+        let unique = format!(
+            "litepy_tb_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let utils_dir = root.join("utils");
+        std::fs::create_dir_all(&utils_dir).unwrap();
+        let helper_path = utils_dir.join("helper.py");
+        std::fs::write(&helper_path, "def ok():\n    return 1\n").unwrap();
+
+        let rel_tb = r#"  File "utils/helper.py", line 10, in ok"#;
+        assert_eq!(
+            parse_traceback_location(rel_tb, Some(&root)),
+            Some((root.join("utils/helper.py"), 10))
+        );
+
+        // Compact relative `utils/helper.py:2` resolved against workspace_root
+        assert_eq!(
+            parse_traceback_location("FAILED utils/helper.py:2 - AssertionError", Some(&root)),
+            Some((root.join("utils/helper.py"), 2))
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+
+        // 4. Compact `file.py:23`, `src/main.rs:10:5`, and Windows `F:\dir\file.py:42:5`
+        assert_eq!(
+            parse_traceback_location("error in file.py:23", None),
+            Some((PathBuf::from("file.py"), 23))
+        );
+        assert_eq!(
+            parse_traceback_location("   --> src/main.rs:10:5", None),
+            Some((PathBuf::from("src/main.rs"), 10))
+        );
+        assert_eq!(
+            parse_traceback_location(r"F:\dir\file.py:42:5: E501 line too long", None),
+            Some((PathBuf::from(r"F:\dir\file.py"), 42))
+        );
+
+        // 5. URLs and plain text should not false-positive
+        assert_eq!(
+            parse_traceback_location("Listening on http://127.0.0.1:8000", None),
+            None
+        );
+        assert_eq!(parse_traceback_location("total: 42", None), None);
     }
 }

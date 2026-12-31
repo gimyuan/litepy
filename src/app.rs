@@ -2,7 +2,7 @@ use eframe::egui::{
     self, Align2, Color32, FontId, Id, Margin, Order, Pos2, Rect, RichText, Rounding, Sense,
     Stroke, Vec2,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -10,19 +10,23 @@ use crate::config::{self, PersistedConfig};
 use crate::dap::{
     detect_workspace_python, split_run_args, DebugController, RunEvent, ScriptRunner,
 };
-use crate::editor::{EditorState, SyntaxHighlighter};
+use crate::editor::{normalize_path, EditorState, SyntaxHighlighter};
 use crate::git::{set_git_executable, GitTaskResult, GitWorker};
-use crate::intel::CodeIntel;
+use crate::intel::{CodeIntel, SyntaxChecker};
 use crate::terminal::{EmbeddedTerminal, TerminalEvent};
 use crate::types::{
-    current_process_memory_mb, AppSettings, DebugEvent, DebugState, DefinitionLocation,
-    GitRepoSnapshot, LineEnding, OpenFolderBehavior,
+    current_process_memory_mb, AppSettings, DebugEvent, DebugState, DefinitionLocation, Diagnostic,
+    DiagnosticSeverity, GitRepoSnapshot, GutterDiffKind, LineEnding, OpenFolderBehavior,
 };
 use crate::ui::code_view::{self, CodeViewAction, CodeViewState, DiffView};
-use crate::ui::debug_panel::{self, DebugPanelAction, DebugPanelState, DebugPanelTab};
+use crate::ui::debug_panel::{
+    self, DebugPanelAction, DebugPanelState, DebugPanelTab, WatchEntry,
+};
 use crate::ui::git_panel::GitPanelAction;
 use crate::ui::icons::{self, Icon, MascotMood};
-use crate::ui::quick_open::{self, GoToLineState, QuickOpenState};
+use crate::ui::quick_open::{
+    self, CommandPaletteState, GoToLineState, PaletteCommand, QuickOpenState, SymbolOutlineState,
+};
 use crate::ui::settings_modal::{self, SettingsModalState};
 use crate::ui::sidebar::{self, SidebarAction, SidebarState, SidebarTab};
 use crate::ui::status_bar::{self, StatusBarAction, StatusBarInfo};
@@ -90,6 +94,12 @@ pub struct LitePyApp {
     debug_panel: DebugPanelState,
     quick_open: QuickOpenState,
     goto_line: GoToLineState,
+    command_palette: CommandPaletteState,
+    symbol_outline: SymbolOutlineState,
+    syntax_checker: SyntaxChecker,
+    diagnostics_by_file: HashMap<PathBuf, Vec<Diagnostic>>,
+    pending_diag_check: Option<(PathBuf, Instant)>,
+    gutter_diffs: HashMap<PathBuf, BTreeMap<usize, GutterDiffKind>>,
     file_op_dialog: Option<FileOpDialog>,
     file_op_focus_next: bool,
     file_op_just_opened: bool,
@@ -139,6 +149,7 @@ impl LitePyApp {
             },
             run_args: cfg.run_args,
             load_dotenv: cfg.load_dotenv,
+            trim_trailing_whitespace: cfg.trim_trailing_whitespace,
         };
 
         set_git_executable(&settings.git_path);
@@ -199,6 +210,12 @@ impl LitePyApp {
             debug_panel,
             quick_open: QuickOpenState::default(),
             goto_line: GoToLineState::default(),
+            command_palette: CommandPaletteState::default(),
+            symbol_outline: SymbolOutlineState::default(),
+            syntax_checker: SyntaxChecker::new(),
+            diagnostics_by_file: HashMap::new(),
+            pending_diag_check: None,
+            gutter_diffs: HashMap::new(),
             file_op_dialog: None,
             file_op_focus_next: false,
             file_op_just_opened: false,
@@ -230,8 +247,11 @@ impl LitePyApp {
                 if let Err(err) = app.editor.open_file(path) {
                     app.set_toast(err);
                 } else if let Some(doc) = app.editor.active_doc() {
-                    if let Some(p) = &doc.path {
-                        app.intel.update_buffer(p, &doc.content);
+                    if let Some(p) = doc.path.clone() {
+                        let content = doc.content.clone();
+                        app.intel.update_buffer(&p, &content);
+                        app.trigger_syntax_check_now(&p, &content);
+                        app.request_gutter_diff_for(&p);
                     }
                 }
                 app.save_persisted_config();
@@ -253,6 +273,13 @@ impl LitePyApp {
                     if let Some(active_p) = saved_active_tab {
                         if active_p.is_file() {
                             let _ = app.editor.open_file(active_p);
+                        }
+                    }
+                    if let Some(doc) = app.editor.active_doc() {
+                        if let Some(p) = doc.path.clone() {
+                            let content = doc.content.clone();
+                            app.trigger_syntax_check_now(&p, &content);
+                            app.request_gutter_diff_for(&p);
                         }
                     }
                     app.save_persisted_config();
@@ -288,6 +315,7 @@ impl LitePyApp {
             tab_size: self.settings.tab_size,
             run_args: self.settings.run_args.clone(),
             load_dotenv: self.settings.load_dotenv,
+            trim_trailing_whitespace: self.settings.trim_trailing_whitespace,
             last_open_tabs,
             last_active_tab,
             word_wrap: self.word_wrap,
@@ -381,6 +409,61 @@ impl LitePyApp {
         self.status_toast = Some((msg.into(), Instant::now()));
     }
 
+    fn is_python_file(path: &Path) -> bool {
+        path.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("py") || e.eq_ignore_ascii_case("pyi"))
+    }
+
+    fn trigger_syntax_check_now(&mut self, path: &Path, content: &str) {
+        if Self::is_python_file(path) {
+            let norm = normalize_path(path);
+            self.syntax_checker.request_check(
+                &self.settings.python_path,
+                norm,
+                content.to_string(),
+            );
+        }
+    }
+
+    fn schedule_syntax_check(&mut self, path: &Path) {
+        if Self::is_python_file(path) {
+            self.pending_diag_check = Some((normalize_path(path), Instant::now()));
+        }
+    }
+
+    fn request_gutter_diff_for(&self, path: &Path) {
+        if let Some(root) = self.git_repo_root() {
+            self.git_worker
+                .request_gutter_diff(root, normalize_path(path));
+        }
+    }
+
+    fn request_gutter_diff_for_active(&self) {
+        if let Some(path) = self.editor.active_doc().and_then(|d| d.path.as_deref()) {
+            self.request_gutter_diff_for(path);
+        }
+    }
+
+    fn evaluate_all_watches(&mut self) {
+        if !matches!(self.debug.state(), DebugState::Paused { .. }) {
+            return;
+        }
+        let frame_id = self
+            .debug_panel
+            .selected_frame_id
+            .or_else(|| self.debug_panel.stack_frames.first().map(|f| f.id));
+        let exprs: Vec<String> = self
+            .debug_panel
+            .watches
+            .iter()
+            .map(|w| w.expression.clone())
+            .collect();
+        for expr in exprs {
+            self.debug.evaluate(&expr, frame_id);
+        }
+    }
+
     fn open_workspace(&mut self, dir: PathBuf) {
         match Workspace::open_folder(dir.clone()) {
             Ok(ws) => {
@@ -419,10 +502,15 @@ impl LitePyApp {
         };
         match res {
             Ok(idx) => {
-                if let Some(tab) = self.editor.tabs.get(idx) {
-                    if let Some(p) = &tab.path {
-                        self.intel.update_buffer(p, &tab.content);
-                    }
+                if let Some((p, content)) = self
+                    .editor
+                    .tabs
+                    .get(idx)
+                    .and_then(|t| t.path.clone().map(|p| (p, t.content.clone())))
+                {
+                    self.intel.update_buffer(&p, &content);
+                    self.trigger_syntax_check_now(&p, &content);
+                    self.request_gutter_diff_for(&p);
                 }
                 if let Some(l) = line {
                     let target = l.max(1);
@@ -514,9 +602,13 @@ impl LitePyApp {
     }
 
     fn save_active_document(&mut self) {
+        let trim_ws = self.settings.trim_trailing_whitespace;
         let Some(doc) = self.editor.active_doc_mut() else {
             return;
         };
+        if trim_ws {
+            doc.trim_trailing_whitespace();
+        }
 
         let result = if doc.path.is_some() {
             doc.save()
@@ -535,11 +627,16 @@ impl LitePyApp {
         match result {
             Ok(()) => {
                 self.had_recent_error = false;
-                if let Some(doc) = self.editor.active_doc() {
-                    if let Some(p) = &doc.path {
-                        self.dismissed_external_mtimes.remove(p);
-                        self.intel.update_buffer(p, &doc.content);
-                    }
+                self.pending_diag_check = None;
+                if let Some((p, content)) = self
+                    .editor
+                    .active_doc()
+                    .and_then(|d| d.path.clone().map(|p| (p, d.content.clone())))
+                {
+                    self.dismissed_external_mtimes.remove(&p);
+                    self.intel.update_buffer(&p, &content);
+                    self.trigger_syntax_check_now(&p, &content);
+                    self.request_gutter_diff_for(&p);
                 }
                 self.save_persisted_config();
                 self.set_toast("已保存");
@@ -704,10 +801,42 @@ impl LitePyApp {
     fn poll_background_events(&mut self) {
         self.intel.poll_background_index();
 
+        if let Some((path, since)) = self.pending_diag_check.clone() {
+            if since.elapsed() >= Duration::from_millis(450) {
+                self.pending_diag_check = None;
+                let content = self
+                    .editor
+                    .tabs
+                    .iter()
+                    .find(|t| t.path.as_deref().map(normalize_path) == Some(path.clone()))
+                    .map(|t| t.content.clone());
+                if let Some(c) = content {
+                    self.trigger_syntax_check_now(&path, &c);
+                }
+            }
+        }
+        if let Some((file, diags)) = self.syntax_checker.poll_results() {
+            let norm = normalize_path(&file);
+            if diags.is_empty() {
+                self.diagnostics_by_file.remove(&norm);
+            } else {
+                self.diagnostics_by_file.insert(norm, diags);
+            }
+        }
+
         for res in self.git_worker.poll_results() {
             match res {
                 GitTaskResult::Snapshot(snap) => {
                     self.git_snapshot = snap;
+                    self.request_gutter_diff_for_active();
+                }
+                GitTaskResult::GutterDiff { path, marks } => {
+                    let norm = normalize_path(&path);
+                    if marks.is_empty() {
+                        self.gutter_diffs.remove(&norm);
+                    } else {
+                        self.gutter_diffs.insert(norm, marks);
+                    }
                 }
                 GitTaskResult::Diff {
                     path,
@@ -880,6 +1009,7 @@ impl LitePyApp {
                 DebugEvent::StackFrames(frames) => {
                     self.debug_panel.selected_frame_id = frames.first().map(|f| f.id);
                     self.debug_panel.stack_frames = frames;
+                    self.evaluate_all_watches();
                 }
                 DebugEvent::Scopes { frame_id, scopes } => {
                     self.debug_panel.scopes_by_frame.insert(frame_id, scopes);
@@ -892,12 +1022,22 @@ impl LitePyApp {
                     result,
                     is_error,
                 } => {
-                    self.debug_panel
-                        .push_console("eval", format!("> {}", expression));
-                    self.debug_panel.push_console(
-                        if is_error { "error" } else { "eval_result" },
-                        result,
-                    );
+                    let mut matched_watch = false;
+                    for w in &mut self.debug_panel.watches {
+                        if w.expression == expression {
+                            w.value = Some(result.clone());
+                            w.is_error = is_error;
+                            matched_watch = true;
+                        }
+                    }
+                    if !matched_watch {
+                        self.debug_panel
+                            .push_console("eval", format!("> {}", expression));
+                        self.debug_panel.push_console(
+                            if is_error { "error" } else { "eval_result" },
+                            result,
+                        );
+                    }
                 }
                 DebugEvent::Error(err) => {
                     self.had_recent_error = true;
@@ -921,6 +1061,8 @@ impl LitePyApp {
             alt_right,
             ctrl_backtick,
             ctrl_p,
+            ctrl_shift_p,
+            ctrl_shift_o,
             ctrl_g,
             ctrl_w,
             alt_z,
@@ -937,6 +1079,8 @@ impl LitePyApp {
             let ar = i.modifiers.alt && i.key_pressed(egui::Key::ArrowRight);
             let cb = i.modifiers.ctrl && i.key_pressed(egui::Key::Backtick);
             let cp = i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::P);
+            let csp = i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::P);
+            let cso = i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::O);
             let cg = i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::G);
             let cw = i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::W);
             let az = i.modifiers.alt && !i.modifiers.ctrl && i.key_pressed(egui::Key::Z);
@@ -957,7 +1101,7 @@ impl LitePyApp {
                 }
             }
             (
-                cf5, f5, sf5, f10, f11, sf11, f12, al, ar, cb, cp, cg, cw, az, zd,
+                cf5, f5, sf5, f10, f11, sf11, f12, al, ar, cb, cp, csp, cso, cg, cw, az, zd,
             )
         });
 
@@ -978,7 +1122,31 @@ impl LitePyApp {
 
         let is_paused = matches!(self.debug.state(), DebugState::Paused { .. });
 
-        if ctrl_p && !any_modal_open {
+        if ctrl_shift_p && !any_modal_open {
+            self.command_palette.open = !self.command_palette.open;
+            if self.command_palette.open {
+                self.command_palette.just_opened = true;
+                self.command_palette.query.clear();
+                self.command_palette.selected_idx = 0;
+                self.command_palette.focus_input_next_frame = true;
+                self.quick_open.open = false;
+                self.goto_line.open = false;
+                self.symbol_outline.open = false;
+            }
+        } else if ctrl_shift_o && !any_modal_open {
+            if self.editor.active_doc().is_some() {
+                self.symbol_outline.open = !self.symbol_outline.open;
+                if self.symbol_outline.open {
+                    self.symbol_outline.just_opened = true;
+                    self.symbol_outline.query.clear();
+                    self.symbol_outline.selected_idx = 0;
+                    self.symbol_outline.focus_input_next_frame = true;
+                    self.quick_open.open = false;
+                    self.goto_line.open = false;
+                    self.command_palette.open = false;
+                }
+            }
+        } else if ctrl_p && !any_modal_open {
             self.quick_open.open = !self.quick_open.open;
             if self.quick_open.open {
                 self.quick_open.just_opened = true;
@@ -986,6 +1154,8 @@ impl LitePyApp {
                 self.quick_open.selected_idx = 0;
                 self.quick_open.focus_input_next_frame = true;
                 self.goto_line.open = false;
+                self.command_palette.open = false;
+                self.symbol_outline.open = false;
             }
         } else if ctrl_g && !any_modal_open {
             if self.editor.active_doc().is_some() {
@@ -995,9 +1165,17 @@ impl LitePyApp {
                     self.goto_line.input.clear();
                     self.goto_line.focus_input_next_frame = true;
                     self.quick_open.open = false;
+                    self.command_palette.open = false;
+                    self.symbol_outline.open = false;
                 }
             }
-        } else if ctrl_w && !any_modal_open && !self.quick_open.open && !self.goto_line.open {
+        } else if ctrl_w
+            && !any_modal_open
+            && !self.quick_open.open
+            && !self.goto_line.open
+            && !self.command_palette.open
+            && !self.symbol_outline.open
+        {
             if let Some(idx) = self.editor.active_tab {
                 self.request_close_action(ctx, PendingCloseAction::Tab(idx));
             }
@@ -2427,20 +2605,47 @@ impl LitePyApp {
     fn execute_close_action(&mut self, ctx: &egui::Context, action: PendingCloseAction) {
         match action {
             PendingCloseAction::Tab(idx) => {
+                if let Some(p) = self
+                    .editor
+                    .tabs
+                    .get(idx)
+                    .and_then(|t| t.path.as_deref())
+                    .map(normalize_path)
+                {
+                    self.diagnostics_by_file.remove(&p);
+                    self.gutter_diffs.remove(&p);
+                }
                 self.editor.close_tab(idx);
                 self.save_persisted_config();
             }
             PendingCloseAction::OtherTabs(idx) => {
+                let keep = self
+                    .editor
+                    .tabs
+                    .get(idx)
+                    .and_then(|t| t.path.as_deref())
+                    .map(normalize_path);
+                self.diagnostics_by_file
+                    .retain(|p, _| keep.as_ref() == Some(p));
+                self.gutter_diffs.retain(|p, _| keep.as_ref() == Some(p));
                 self.editor.close_other_tabs(idx);
                 self.save_persisted_config();
                 self.set_toast("已关闭其他标签页");
             }
             PendingCloseAction::TabsToRight(idx) => {
+                for tab in self.editor.tabs.iter().skip(idx + 1) {
+                    if let Some(p) = tab.path.as_deref().map(normalize_path) {
+                        self.diagnostics_by_file.remove(&p);
+                        self.gutter_diffs.remove(&p);
+                    }
+                }
                 self.editor.close_tabs_to_right(idx);
                 self.save_persisted_config();
                 self.set_toast("已关闭右侧标签页");
             }
             PendingCloseAction::AllTabs => {
+                self.diagnostics_by_file.clear();
+                self.gutter_diffs.clear();
                 self.editor.close_all_tabs();
                 self.save_persisted_config();
                 self.set_toast("已关闭全部标签页");
@@ -2459,6 +2664,15 @@ impl LitePyApp {
                 self.code_view.active_diff = None;
                 if idx < self.editor.tabs.len() {
                     self.editor.active_tab = Some(idx);
+                    if let Some((p, content)) = self
+                        .editor
+                        .tabs
+                        .get(idx)
+                        .and_then(|t| t.path.clone().map(|p| (p, t.content.clone())))
+                    {
+                        self.trigger_syntax_check_now(&p, &content);
+                        self.request_gutter_diff_for(&p);
+                    }
                     self.save_persisted_config();
                 }
             }
@@ -2510,6 +2724,16 @@ impl LitePyApp {
                     if let Some(tab) = self.editor.tabs.get(tab_idx) {
                         self.intel.update_buffer(&path, &tab.content);
                     }
+                    self.schedule_syntax_check(&path);
+                }
+            }
+            CodeViewAction::OpenSymbolOutline => {
+                if self.editor.active_doc().is_some() {
+                    self.symbol_outline.open = true;
+                    self.symbol_outline.just_opened = true;
+                    self.symbol_outline.query.clear();
+                    self.symbol_outline.selected_idx = 0;
+                    self.symbol_outline.focus_input_next_frame = true;
                 }
             }
             CodeViewAction::ReloadExternalTab(idx) => {
@@ -2554,7 +2778,7 @@ impl LitePyApp {
         }
     }
 
-    fn handle_debug_panel_action(&mut self, action: DebugPanelAction) {
+    fn handle_debug_panel_action(&mut self, ctx: &egui::Context, action: DebugPanelAction) {
         match action {
             DebugPanelAction::Evaluate(expr) => {
                 let frame_id = self.debug_panel.selected_frame_id;
@@ -2564,6 +2788,7 @@ impl LitePyApp {
                 if !self.debug_panel.scopes_by_frame.contains_key(&frame_id) {
                     self.debug.request_scopes(frame_id);
                 }
+                self.evaluate_all_watches();
             }
             DebugPanelAction::RequestVariables(var_ref) => {
                 self.debug.request_variables(var_ref);
@@ -2641,6 +2866,31 @@ impl LitePyApp {
                         self.debug_panel.push_terminal("error", err);
                     }
                 }
+            }
+            DebugPanelAction::AddWatch(expr) => {
+                if !self.debug_panel.watches.iter().any(|w| w.expression == expr) {
+                    self.debug_panel.watches.push(WatchEntry {
+                        expression: expr.clone(),
+                        value: None,
+                        is_error: false,
+                    });
+                }
+                if matches!(self.debug.state(), DebugState::Paused { .. }) {
+                    let frame_id = self
+                        .debug_panel
+                        .selected_frame_id
+                        .or_else(|| self.debug_panel.stack_frames.first().map(|f| f.id));
+                    self.debug.evaluate(&expr, frame_id);
+                }
+            }
+            DebugPanelAction::RemoveWatch(idx) => {
+                if idx < self.debug_panel.watches.len() {
+                    self.debug_panel.watches.remove(idx);
+                }
+            }
+            DebugPanelAction::CopyText { text, label } => {
+                ctx.copy_text(text);
+                self.set_toast(label);
             }
             DebugPanelAction::ClosePanel => {
                 self.debug_panel.visible = false;
@@ -3557,6 +3807,9 @@ impl LitePyApp {
                     if tab.reload().is_ok() {
                         self.dismissed_external_mtimes.remove(&p);
                         self.intel.update_buffer(&p, &tab.content);
+                        if Self::is_python_file(&p) {
+                            self.pending_diag_check = Some((normalize_path(&p), Instant::now()));
+                        }
                         reloaded_titles.push(tab.title.clone());
                     }
                 } else {
@@ -3570,6 +3823,7 @@ impl LitePyApp {
             }
         }
         if let Some(last) = reloaded_titles.last() {
+            self.request_gutter_diff_for_active();
             if reloaded_titles.len() == 1 {
                 self.set_toast(format!("已自动重载外部更新: {}", last));
             } else {
@@ -3642,6 +3896,117 @@ impl LitePyApp {
                 });
         }
     }
+    fn execute_palette_command(&mut self, ctx: &egui::Context, cmd: PaletteCommand) {
+        match cmd {
+            PaletteCommand::RunScript => self.run_active_python_file(),
+            PaletteCommand::StartDebug => {
+                if matches!(self.debug.state(), DebugState::Paused { .. }) {
+                    self.debug.continue_exec();
+                } else if !self.is_debug_active() {
+                    self.start_debugging_active_file();
+                }
+            }
+            PaletteCommand::QuickOpen => {
+                self.quick_open.open = true;
+                self.quick_open.just_opened = true;
+                self.quick_open.query.clear();
+                self.quick_open.selected_idx = 0;
+                self.quick_open.focus_input_next_frame = true;
+            }
+            PaletteCommand::SymbolOutline => {
+                if self.editor.active_doc().is_some() {
+                    self.symbol_outline.open = true;
+                    self.symbol_outline.just_opened = true;
+                    self.symbol_outline.query.clear();
+                    self.symbol_outline.selected_idx = 0;
+                    self.symbol_outline.focus_input_next_frame = true;
+                }
+            }
+            PaletteCommand::GoToLine => {
+                if self.editor.active_doc().is_some() {
+                    self.goto_line.open = true;
+                    self.goto_line.just_opened = true;
+                    self.goto_line.input.clear();
+                    self.goto_line.focus_input_next_frame = true;
+                }
+            }
+            PaletteCommand::FindReplace => {
+                if self.editor.active_doc().is_some() {
+                    self.code_view.active_diff = None;
+                    self.code_view.find_open = true;
+                    self.code_view.replace_open = true;
+                    self.code_view.focus_find_next_frame = true;
+                }
+            }
+            PaletteCommand::ToggleWordWrap => {
+                self.word_wrap = !self.word_wrap;
+                self.save_persisted_config();
+                self.set_toast(if self.word_wrap {
+                    "已开启自动换行 (Alt+Z)"
+                } else {
+                    "已关闭自动换行 (Alt+Z)"
+                });
+            }
+            PaletteCommand::TrimTrailingWhitespace => {
+                if let Some(doc) = self.editor.active_doc_mut() {
+                    if doc.trim_trailing_whitespace() {
+                        if let Some(p) = doc.path.clone() {
+                            let content = doc.content.clone();
+                            self.intel.update_buffer(&p, &content);
+                        }
+                        self.set_toast("已清理当前文件行尾空格");
+                    } else {
+                        self.set_toast("当前文件没有多余行尾空格");
+                    }
+                }
+            }
+            PaletteCommand::ToggleTerminal => {
+                if self.debug_panel.visible
+                    && self.debug_panel.active_tab == DebugPanelTab::Terminal
+                {
+                    self.debug_panel.visible = false;
+                } else {
+                    self.debug_panel.visible = true;
+                    self.debug_panel.active_tab = DebugPanelTab::Terminal;
+                    self.debug_panel.focus_terminal_next_frame = true;
+                    self.ensure_terminal_started();
+                }
+                self.save_persisted_config();
+            }
+            PaletteCommand::GitPullKeepLocal => {
+                self.handle_git_action(GitPanelAction::PullKeepLocal);
+            }
+            PaletteCommand::GitBranches => {
+                self.sidebar.visible = true;
+                self.sidebar.active_tab = SidebarTab::Git;
+                self.sidebar.git.branch_menu_open = true;
+                if let Some(root) = self.git_repo_root() {
+                    self.git_worker.request_snapshot(root);
+                }
+            }
+            PaletteCommand::SwitchTheme(kind) => {
+                self.set_theme_kind(ctx, kind);
+            }
+            PaletteCommand::OpenSettings => {
+                self.settings_modal.open = true;
+                self.settings_modal.just_opened = true;
+            }
+            PaletteCommand::ToggleSidebar => {
+                self.sidebar.visible = !self.sidebar.visible;
+            }
+            PaletteCommand::CloseOtherTabs => {
+                if let Some(idx) = self.editor.active_tab {
+                    self.request_close_action(ctx, PendingCloseAction::OtherTabs(idx));
+                }
+            }
+            PaletteCommand::OpenFolder => self.pick_and_open_folder(None),
+            PaletteCommand::NewFile => {
+                self.code_view.active_diff = None;
+                self.editor.new_untitled();
+            }
+            PaletteCommand::SaveFile => self.save_active_document(),
+        }
+    }
 }
 
 impl eframe::App for LitePyApp {
@@ -3708,6 +4073,23 @@ impl eframe::App for LitePyApp {
         let status_msg = self.status_toast.as_ref().map(|(m, _)| m.as_str());
         let mut status_action = None;
 
+        let (diag_errors, diag_warnings, all_diagnostics) = {
+            let mut errs = 0usize;
+            let mut warns = 0usize;
+            let mut all: Vec<Diagnostic> = Vec::new();
+            for list in self.diagnostics_by_file.values() {
+                for d in list {
+                    match d.severity {
+                        DiagnosticSeverity::Error => errs += 1,
+                        DiagnosticSeverity::Warning => warns += 1,
+                    }
+                    all.push(d.clone());
+                }
+            }
+            all.sort_by(|a, b| a.file.cmp(&b.file).then_with(|| a.line.cmp(&b.line)));
+            (errs, warns, all)
+        };
+
         egui::TopBottomPanel::bottom("status_bar")
             .exact_height(32.0)
             .show_separator_line(false)
@@ -3722,6 +4104,8 @@ impl eframe::App for LitePyApp {
                     debug_state: self.debug.state(),
                     script_running: self.runner.is_running(),
                     mascot_mood: mood,
+                    diagnostic_errors: diag_errors,
+                    diagnostic_warnings: diag_warnings,
                     cursor_line,
                     cursor_col,
                     active_file_encoding: "UTF-8",
@@ -3745,6 +4129,11 @@ impl eframe::App for LitePyApp {
                 }
                 StatusBarAction::ToggleDebugPanel => {
                     self.debug_panel.visible = !self.debug_panel.visible;
+                    self.save_persisted_config();
+                }
+                StatusBarAction::OpenProblemsTab => {
+                    self.debug_panel.visible = true;
+                    self.debug_panel.active_tab = DebugPanelTab::Problems;
                     self.save_persisted_config();
                 }
                 StatusBarAction::OpenSettings => {
@@ -3817,6 +4206,7 @@ impl eframe::App for LitePyApp {
         }
 
         // 5. Collapsible Debug Panel
+        let workspace_root = self.workspace.as_ref().map(|w| w.root().to_path_buf());
         let mut debug_actions = Vec::new();
         if self.debug_panel.visible {
             let breakpoints = self.editor.all_breakpoints();
@@ -3834,12 +4224,14 @@ impl eframe::App for LitePyApp {
                         &mut self.debug_panel,
                         &dbg_state,
                         &breakpoints,
+                        &all_diagnostics,
+                        workspace_root.as_deref(),
                         &pal,
                     );
                 });
         }
         for act in debug_actions {
-            self.handle_debug_panel_action(act);
+            self.handle_debug_panel_action(ctx, act);
         }
 
         // 6. Central Editor Area
@@ -3850,10 +4242,26 @@ impl eframe::App for LitePyApp {
             || self.pending_open_folder.is_some()
             || self.quick_open.open
             || self.goto_line.open
+            || self.command_palette.open
+            || self.symbol_outline.open
             || self.file_op_dialog.is_some()
             || self.pending_close.is_some()
             || self.cond_bp_editor.is_some();
-        let workspace_root = self.workspace.as_ref().map(|w| w.root().to_path_buf());
+        let active_norm_path = self
+            .editor
+            .active_doc()
+            .and_then(|d| d.path.as_deref())
+            .map(normalize_path);
+        let active_diags: Vec<Diagnostic> = active_norm_path
+            .as_ref()
+            .and_then(|p| self.diagnostics_by_file.get(p))
+            .cloned()
+            .unwrap_or_default();
+        let active_gutter_diff: BTreeMap<usize, GutterDiffKind> = active_norm_path
+            .as_ref()
+            .and_then(|p| self.gutter_diffs.get(p))
+            .cloned()
+            .unwrap_or_default();
         let mut code_actions = Vec::new();
         egui::CentralPanel::default()
             .frame(theme::panel_frame(pal.bg_editor))
@@ -3864,6 +4272,8 @@ impl eframe::App for LitePyApp {
                     &self.highlighter,
                     &mut self.intel,
                     workspace_root.as_deref(),
+                    &active_diags,
+                    &active_gutter_diff,
                     &dbg_state,
                     self.settings.font_size,
                     self.settings.tab_size,
@@ -3884,6 +4294,30 @@ impl eframe::App for LitePyApp {
         self.show_conditional_bp_popover(ctx);
         self.show_file_op_dialog(ctx);
         self.show_unsaved_guard_modal(ctx);
+        if let Some(cmd) =
+            quick_open::show_command_palette(ctx, &mut self.command_palette, &pal)
+        {
+            self.execute_palette_command(ctx, cmd);
+        }
+        if self.symbol_outline.open {
+            let symbols = self
+                .editor
+                .active_doc()
+                .map(|d| self.intel.file_symbols(d.path.as_deref(), &d.content))
+                .unwrap_or_default();
+            if let Some((line, col)) =
+                quick_open::show_symbol_outline(ctx, &mut self.symbol_outline, &symbols, &pal)
+            {
+                if let Some(idx) = self.editor.active_tab {
+                    let char_idx = self.editor.tabs[idx].char_index_for_line(line) + col;
+                    self.editor.tabs[idx].cursor_line = line;
+                    self.editor.tabs[idx].cursor_col = col + 1;
+                    self.code_view.pending_scroll_to_line = Some(line);
+                    self.code_view.pending_cursor_char_idx = Some(char_idx);
+                    self.code_view.pending_focus_editor = true;
+                }
+            }
+        }
         if let Some(picked_file) =
             quick_open::show_quick_open(ctx, &mut self.quick_open, self.workspace.as_ref(), &pal)
         {
@@ -3915,7 +4349,12 @@ impl eframe::App for LitePyApp {
                 && self.debug_panel.active_tab == DebugPanelTab::Terminal)
         {
             ctx.request_repaint_after(Duration::from_millis(60));
-        } else if self.is_debug_active() || self.git_worker.is_busy() || self.intel.is_indexing() {
+        } else if self.is_debug_active()
+            || self.git_worker.is_busy()
+            || self.intel.is_indexing()
+            || self.syntax_checker.is_checking()
+            || self.pending_diag_check.is_some()
+        {
             ctx.request_repaint_after(Duration::from_millis(100));
         } else if self.terminal.is_running() {
             ctx.request_repaint_after(Duration::from_millis(250));

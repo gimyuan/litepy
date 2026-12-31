@@ -62,6 +62,8 @@ pub struct PersistedConfig {
     pub run_args: String,
     #[serde(default = "default_true")]
     pub load_dotenv: bool,
+    #[serde(default = "default_true")]
+    pub trim_trailing_whitespace: bool,
     #[serde(default)]
     pub last_open_tabs: Vec<PathBuf>,
     #[serde(default)]
@@ -93,6 +95,7 @@ impl Default for PersistedConfig {
             tab_size: app.tab_size,
             run_args: app.run_args,
             load_dotenv: app.load_dotenv,
+            trim_trailing_whitespace: app.trim_trailing_whitespace,
             last_open_tabs: Vec::new(),
             last_active_tab: None,
             word_wrap: false,
@@ -208,6 +211,7 @@ mod tests {
             tab_size: 2,
             run_args: "--port 8080 --env \"测试\"".to_string(),
             load_dotenv: false,
+            trim_trailing_whitespace: false,
             last_open_tabs: vec![
                 PathBuf::from(r"F:\学习\编辑器\测试项目\main.py"),
                 PathBuf::from(r"F:\学习\编辑器\测试项目\utils\中文.py"),
@@ -277,6 +281,7 @@ mod tests {
         assert_eq!(loaded.tab_size, 4);
         assert_eq!(loaded.run_args, "");
         assert!(loaded.load_dotenv);
+        assert!(loaded.trim_trailing_whitespace);
         assert!(loaded.last_open_tabs.is_empty());
         assert_eq!(loaded.last_active_tab, None);
         assert!(!loaded.word_wrap);

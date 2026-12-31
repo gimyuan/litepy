@@ -1,6 +1,8 @@
 use crate::types::{
     detect_default_git, GitCommitInfo, GitFileEntry, GitFileStatus, GitRepoSnapshot, GitStashEntry,
+    GutterDiffKind,
 };
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -623,6 +625,29 @@ impl GitClient {
         ))
     }
 
+    /// Computes per-line Git gutter diff indicators (`Added` / `Modified` / `Deleted`)
+    /// relative to `HEAD` for `rel_path` via `git diff -U0 --no-color HEAD -- <rel_path>`.
+    /// Gracefully returns an empty map for unborn repositories, untracked files, or errors.
+    pub fn file_gutter_diff(repo_root: &Path, rel_path: &str) -> BTreeMap<usize, GutterDiffKind> {
+        let rel = rel_path.trim();
+        if rel.is_empty() {
+            return BTreeMap::new();
+        }
+        let Ok(has_head) = Self::has_head(repo_root) else {
+            return BTreeMap::new();
+        };
+        if !has_head {
+            return BTreeMap::new();
+        }
+        let Ok(out) = run_git(repo_root, &["diff", "-U0", "--no-color", "HEAD", "--", rel]) else {
+            return BTreeMap::new();
+        };
+        if !out.success || out.stdout.is_empty() {
+            return BTreeMap::new();
+        }
+        parse_gutter_diff_hunks(&out.stdout)
+    }
+
     /// Updates an existing remote URL (`git remote set-url`) or adds the remote (`git remote add`).
     pub fn set_remote_url(
         repo_root: &Path,
@@ -751,6 +776,10 @@ pub enum GitTaskResult {
     Action {
         action: String,
         result: Result<String, String>,
+    },
+    GutterDiff {
+        path: PathBuf,
+        marks: BTreeMap<usize, GutterDiffKind>,
     },
 }
 
@@ -915,6 +944,18 @@ impl GitWorker {
         });
     }
 
+    pub fn request_gutter_diff(&self, repo_root: PathBuf, full_path: PathBuf) {
+        self.spawn_task(move |tx| {
+            let marks = relative_git_path(&repo_root, &full_path)
+                .map(|rel| GitClient::file_gutter_diff(&repo_root, &rel))
+                .unwrap_or_default();
+            let _ = tx.send(GitTaskResult::GutterDiff {
+                path: full_path,
+                marks,
+            });
+        });
+    }
+
     fn spawn_mutating_action<F>(&self, action_name: &'static str, repo_root: PathBuf, op: F)
     where
         F: FnOnce(&Path) -> Result<String, String> + Send + 'static,
@@ -942,6 +983,118 @@ impl GitWorker {
             task(&tx);
         });
     }
+}
+
+/// Parses unified diff hunk headers (`@@ -old_start[,old_count] +new_start[,new_count] @@`)
+/// into 1-based line-number gutter marks.
+pub fn parse_gutter_diff_hunks(diff_text: &str) -> BTreeMap<usize, GutterDiffKind> {
+    let mut marks = BTreeMap::new();
+
+    for raw_line in diff_text.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let Some(rest) = line.strip_prefix("@@ ") else {
+            continue;
+        };
+        let Some(header_end) = rest.find(" @@") else {
+            continue;
+        };
+        let header = &rest[..header_end];
+        let mut parts = header.split_whitespace();
+        let Some(old_part) = parts.next() else {
+            continue;
+        };
+        let Some(new_part) = parts.next() else {
+            continue;
+        };
+        let Some(old_spec) = old_part.strip_prefix('-') else {
+            continue;
+        };
+        let Some(new_spec) = new_part.strip_prefix('+') else {
+            continue;
+        };
+
+        let Some((_, old_count)) = parse_hunk_range(old_spec) else {
+            continue;
+        };
+        let Some((new_start, new_count)) = parse_hunk_range(new_spec) else {
+            continue;
+        };
+
+        if old_count == 0 && new_count > 0 {
+            for line_no in new_start..(new_start + new_count) {
+                if line_no > 0 {
+                    marks.insert(line_no, GutterDiffKind::Added);
+                }
+            }
+        } else if new_count == 0 && old_count > 0 {
+            let anchor = new_start.max(1);
+            marks.entry(anchor).or_insert(GutterDiffKind::Deleted);
+        } else if old_count > 0 && new_count > 0 {
+            for line_no in new_start..(new_start + new_count) {
+                if line_no > 0 {
+                    marks.insert(line_no, GutterDiffKind::Modified);
+                }
+            }
+        }
+    }
+
+    marks
+}
+
+fn parse_hunk_range(spec: &str) -> Option<(usize, usize)> {
+    match spec.split_once(',') {
+        Some((start, count)) => Some((start.parse().ok()?, count.parse().ok()?)),
+        None => Some((spec.parse().ok()?, 1)),
+    }
+}
+
+fn relative_git_path(repo_root: &Path, full_path: &Path) -> Option<String> {
+    let norm_root = normalize_path_for_git(repo_root);
+    let norm_file = normalize_path_for_git(full_path);
+
+    if let Ok(rel) = norm_file.strip_prefix(&norm_root) {
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if !rel_str.is_empty() {
+            return Some(rel_str);
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let root_str = norm_root
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_string();
+        let file_str = norm_file.to_string_lossy().replace('\\', "/");
+        let root_lower = root_str.to_ascii_lowercase();
+        let file_lower = file_str.to_ascii_lowercase();
+        if file_lower.starts_with(&root_lower) {
+            let tail = &file_str[root_str.len()..];
+            if let Some(stripped) = tail.strip_prefix('/') {
+                if !stripped.is_empty() {
+                    return Some(stripped.to_string());
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn normalize_path_for_git(path: &Path) -> PathBuf {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(windows)]
+    {
+        let raw = canonical.to_string_lossy();
+        if let Some(stripped) = raw.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{stripped}"));
+        }
+        if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    canonical
 }
 
 fn parse_porcelain_status(output: &str) -> (String, usize, usize, Vec<GitFileEntry>) {
@@ -1990,5 +2143,103 @@ mod tests {
             .entries
             .iter()
             .any(|e| e.path == "second.txt" && e.index_status == Some(GitFileStatus::Modified)));
+    }
+
+    #[test]
+    fn test_parse_gutter_diff_hunks_and_real_repo() {
+        let sample = "\
+diff --git a/demo.py b/demo.py
+index 1111111..2222222 100644
+--- a/demo.py
++++ b/demo.py
+@@ -2,0 +3,2 @@
++added_1
++added_2
+@@ -5 +7 @@ def foo():
+-old_line
++new_line
+@@ -9,2 +10,0 @@
+-deleted_1
+-deleted_2
+@@ -12,2 +11,3 @@
+-mod_a
+-mod_b
++mod_a2
++mod_b2
++mod_c2
+";
+        let marks = parse_gutter_diff_hunks(sample);
+        assert_eq!(marks.get(&3), Some(&GutterDiffKind::Added));
+        assert_eq!(marks.get(&4), Some(&GutterDiffKind::Added));
+        assert_eq!(marks.get(&7), Some(&GutterDiffKind::Modified));
+        assert_eq!(marks.get(&10), Some(&GutterDiffKind::Deleted));
+        assert_eq!(marks.get(&11), Some(&GutterDiffKind::Modified));
+        assert_eq!(marks.get(&12), Some(&GutterDiffKind::Modified));
+        assert_eq!(marks.get(&13), Some(&GutterDiffKind::Modified));
+        assert_eq!(marks.len(), 7);
+
+        // Real temp repo test: modify line 2, delete line 4, add lines at bottom
+        let dir = TempDirGuard::new("gutter_diff");
+        let repo = dir.path();
+        assert!(run_git(repo, &["init"]).unwrap().success);
+        assert!(run_git(repo, &["config", "user.name", "LitePy Tester"])
+            .unwrap()
+            .success);
+        assert!(
+            run_git(repo, &["config", "user.email", "tester@litepy.local"])
+                .unwrap()
+                .success
+        );
+        assert!(run_git(repo, &["config", "commit.gpgsign", "false"])
+            .unwrap()
+            .success);
+        assert!(run_git(repo, &["config", "core.autocrlf", "false"])
+            .unwrap()
+            .success);
+
+        let demo_path = repo.join("demo.py");
+        std::fs::write(&demo_path, "a = 1\nb = 2\nc = 3\nd = 4\ne = 5\n").unwrap();
+        // Unborn repo returns empty map gracefully
+        assert!(GitClient::file_gutter_diff(repo, "demo.py").is_empty());
+
+        GitClient::stage_all(repo).unwrap();
+        GitClient::commit(repo, "base demo.py").unwrap();
+
+        // Untracked file returns empty map gracefully
+        std::fs::write(repo.join("untracked.py"), "x = 1\n").unwrap();
+        assert!(GitClient::file_gutter_diff(repo, "untracked.py").is_empty());
+
+        // Line 2 modified (b = 20), line 4 deleted (d = 4 removed), lines 5-6 added
+        std::fs::write(
+            &demo_path,
+            "a = 1\nb = 20\nc = 3\ne = 5\nf = 6\ng = 7\n",
+        )
+        .unwrap();
+
+        let real_marks = GitClient::file_gutter_diff(repo, "demo.py");
+        assert_eq!(real_marks.get(&2), Some(&GutterDiffKind::Modified));
+        assert_eq!(real_marks.get(&3), Some(&GutterDiffKind::Deleted));
+        assert_eq!(real_marks.get(&5), Some(&GutterDiffKind::Added));
+        assert_eq!(real_marks.get(&6), Some(&GutterDiffKind::Added));
+
+        // Verify GitWorker::request_gutter_diff roundtrip
+        let worker = GitWorker::new();
+        worker.request_gutter_diff(repo.to_path_buf(), demo_path.clone());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut received = None;
+        while Instant::now() < deadline {
+            for res in worker.poll_results() {
+                if let GitTaskResult::GutterDiff { path, marks } = res {
+                    received = Some((path, marks));
+                }
+            }
+            if received.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let (got_path, got_marks) = received.expect("GitWorker should return GutterDiff");
+        assert_eq!(got_path, demo_path);
+        assert_eq!(got_marks, real_marks);
     }
 }

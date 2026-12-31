@@ -3,10 +3,13 @@ use eframe::egui::{
     Stroke, Vec2,
 };
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use crate::dap::parse_traceback_location;
 use crate::terminal::AnsiSpan;
-use crate::types::{Breakpoint, DebugState, ScopeInfo, StackFrameInfo, VariableInfo};
+use crate::types::{
+    Breakpoint, DebugState, Diagnostic, DiagnosticSeverity, ScopeInfo, StackFrameInfo, VariableInfo,
+};
 use crate::ui::icons::{self, Icon};
 use crate::ui::theme::{self, ThemePalette};
 
@@ -17,6 +20,14 @@ pub enum DebugPanelTab {
     Terminal,
     VariablesAndStack,
     Breakpoints,
+    Problems,
+}
+
+#[derive(Debug, Clone)]
+pub struct WatchEntry {
+    pub expression: String,
+    pub value: Option<String>,
+    pub is_error: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -46,6 +57,9 @@ pub enum DebugPanelAction {
     ClearTerminal,
     RestartTerminal,
     SwitchToTerminal,
+    AddWatch(String),
+    RemoveWatch(usize),
+    CopyText { text: String, label: String },
     ClosePanel,
 }
 
@@ -65,6 +79,8 @@ pub struct DebugPanelState {
     pub scopes_by_frame: HashMap<i64, Vec<ScopeInfo>>,
     pub vars_by_ref: HashMap<i64, Vec<VariableInfo>>,
     pub requested_refs: HashSet<i64>,
+    pub watch_input: String,
+    pub watches: Vec<WatchEntry>,
 }
 
 impl Default for DebugPanelState {
@@ -85,6 +101,8 @@ impl Default for DebugPanelState {
             scopes_by_frame: HashMap::new(),
             vars_by_ref: HashMap::new(),
             requested_refs: HashSet::new(),
+            watch_input: String::new(),
+            watches: Vec::new(),
         }
     }
 }
@@ -163,11 +181,14 @@ impl DebugPanelState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut egui::Ui,
     state: &mut DebugPanelState,
     debug_state: &DebugState,
     breakpoints: &[Breakpoint],
+    diagnostics: &[Diagnostic],
+    workspace_root: Option<&Path>,
     pal: &ThemePalette,
 ) -> Vec<DebugPanelAction> {
     let mut actions = Vec::new();
@@ -248,6 +269,17 @@ pub fn show(
                                 "断点",
                                 Some(breakpoints.len()).filter(|&n| n > 0),
                                 pal.breakpoint_red,
+                                pal.diff_del_bg,
+                                pal,
+                            );
+                            pill_tab(
+                                ui,
+                                &mut state.active_tab,
+                                DebugPanelTab::Problems,
+                                Some(Icon::Search),
+                                "问题",
+                                Some(diagnostics.len()).filter(|&n| n > 0),
+                                pal.danger,
                                 pal.diff_del_bg,
                                 pal,
                             );
@@ -403,15 +435,26 @@ pub fn show(
             ui.set_min_height(body_h);
             ui.set_max_height(body_h);
             match state.active_tab {
-                DebugPanelTab::Console => {
-                    show_console(ui, state, debug_state, body_h, pal, &mut actions)
+                DebugPanelTab::Console => show_console(
+                    ui,
+                    state,
+                    debug_state,
+                    workspace_root,
+                    body_h,
+                    pal,
+                    &mut actions,
+                ),
+                DebugPanelTab::Terminal => {
+                    show_terminal(ui, state, workspace_root, body_h, pal, &mut actions)
                 }
-                DebugPanelTab::Terminal => show_terminal(ui, state, body_h, pal, &mut actions),
                 DebugPanelTab::VariablesAndStack => {
                     show_variables_and_stack(ui, state, debug_state, body_h, pal, &mut actions)
                 }
                 DebugPanelTab::Breakpoints => {
                     show_breakpoints(ui, breakpoints, body_h, pal, &mut actions)
+                }
+                DebugPanelTab::Problems => {
+                    show_problems(ui, diagnostics, body_h, pal, &mut actions)
                 }
             }
         });
@@ -502,6 +545,7 @@ fn show_console(
     ui: &mut egui::Ui,
     state: &mut DebugPanelState,
     debug_state: &DebugState,
+    workspace_root: Option<&Path>,
     body_h: f32,
     pal: &ThemePalette,
     actions: &mut Vec<DebugPanelAction>,
@@ -579,12 +623,32 @@ fn show_console(
                             "system" | "console" => pal.text_secondary,
                             _ => pal.text_primary,
                         };
-                        ui.label(
-                            RichText::new(line.text.trim_end_matches(&['\r', '\n'][..]))
-                                .monospace()
-                                .size(12.5)
-                                .color(color),
-                        );
+                        let clean = line.text.trim_end_matches(&['\r', '\n'][..]);
+                        if let Some((file, line_num)) =
+                            parse_traceback_location(clean, workspace_root)
+                        {
+                            let resp = ui
+                                .add(
+                                    egui::Label::new(
+                                        RichText::new(clean)
+                                            .monospace()
+                                            .size(12.5)
+                                            .underline()
+                                            .color(color),
+                                    )
+                                    .sense(Sense::click()),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(format!("点击跳转到 {}:{}", file.display(), line_num));
+                            if resp.clicked() {
+                                actions.push(DebugPanelAction::JumpToLocation {
+                                    file,
+                                    line: line_num,
+                                });
+                            }
+                        } else {
+                            ui.label(RichText::new(clean).monospace().size(12.5).color(color));
+                        }
                     }
                 });
         }
@@ -737,6 +801,7 @@ fn adapt_ansi_color(rgb: [u8; 3], is_dark: bool, bold: bool) -> Color32 {
 fn show_terminal(
     ui: &mut egui::Ui,
     state: &mut DebugPanelState,
+    workspace_root: Option<&Path>,
     body_h: f32,
     pal: &ThemePalette,
     actions: &mut Vec<DebugPanelAction>,
@@ -785,6 +850,7 @@ fn show_terminal(
                             "system" => pal.text_muted,
                             _ => pal.text_primary,
                         };
+                        let tb_loc = parse_traceback_location(&line.text, workspace_root);
                         if !line.spans.is_empty() {
                             let mut job = egui::text::LayoutJob::default();
                             for span in &line.spans {
@@ -807,11 +873,53 @@ fn show_terminal(
                                 let fmt = egui::TextFormat {
                                     font_id: FontId::monospace(12.0),
                                     color: fg,
+                                    underline: if tb_loc.is_some() {
+                                        Stroke::new(1.0_f32, fg.gamma_multiply(0.85))
+                                    } else {
+                                        Stroke::NONE
+                                    },
                                     ..Default::default()
                                 };
                                 job.append(&span.text, 0.0, fmt);
                             }
-                            ui.label(job);
+                            if let Some((file, line_num)) = tb_loc {
+                                let resp = ui
+                                    .add(egui::Label::new(job).sense(Sense::click()))
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(format!(
+                                        "点击跳转到 {}:{}",
+                                        file.display(),
+                                        line_num
+                                    ));
+                                if resp.clicked() {
+                                    actions.push(DebugPanelAction::JumpToLocation {
+                                        file,
+                                        line: line_num,
+                                    });
+                                }
+                            } else {
+                                ui.label(job);
+                            }
+                        } else if let Some((file, line_num)) = tb_loc {
+                            let resp = ui
+                                .add(
+                                    egui::Label::new(
+                                        RichText::new(&line.text)
+                                            .monospace()
+                                            .size(12.0)
+                                            .underline()
+                                            .color(default_color),
+                                    )
+                                    .sense(Sense::click()),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(format!("点击跳转到 {}:{}", file.display(), line_num));
+                            if resp.clicked() {
+                                actions.push(DebugPanelAction::JumpToLocation {
+                                    file,
+                                    line: line_num,
+                                });
+                            }
                         } else {
                             ui.label(
                                 RichText::new(&line.text)
@@ -975,7 +1083,8 @@ fn show_variables_and_stack(
         }
 
         let total_width = ui.available_width();
-        let stack_width = (total_width * 0.36).clamp(180.0, 380.0);
+        let stack_width = (total_width * 0.28).clamp(150.0, 290.0);
+        let watch_width = (total_width * 0.28).clamp(160.0, 290.0);
 
         ui.horizontal_top(|ui| {
             // Call Stack
@@ -1050,9 +1159,11 @@ fn show_variables_and_stack(
             ui.painter().rect_filled(div_r, Rounding::ZERO, pal.border);
 
             // Variables
+            let vars_width = (total_width - stack_width - watch_width - 24.0).max(160.0);
             ui.vertical(|ui| {
+                ui.set_width(vars_width);
                 ui.label(
-                    RichText::new("变量")
+                    RichText::new("变量 (点击值可复制)")
                         .size(11.0)
                         .strong()
                         .color(pal.text_muted),
@@ -1132,6 +1243,170 @@ fn show_variables_and_stack(
                         }
                     });
             });
+
+            let (div_r2, _) = ui.allocate_exact_size(Vec2::new(1.0, inner_h), Sense::hover());
+            ui.painter().rect_filled(div_r2, Rounding::ZERO, pal.border);
+
+            // Watch Expressions
+            ui.vertical(|ui| {
+                ui.set_width(watch_width);
+                ui.label(
+                    RichText::new("监视表达式 (Watch)")
+                        .size(11.0)
+                        .strong()
+                        .color(pal.text_muted),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    let input_w = (watch_width - 34.0).max(80.0);
+                    let w_resp = egui::Frame::none()
+                        .fill(pal.bg_panel)
+                        .stroke(Stroke::new(1.0_f32, pal.border_strong))
+                        .rounding(Rounding::same(8.0))
+                        .inner_margin(Margin::symmetric(7.0, 2.0))
+                        .show(ui, |ui| {
+                            ui.set_width(input_w - 14.0);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut state.watch_input)
+                                    .frame(false)
+                                    .font(egui::TextStyle::Monospace)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text(
+                                        RichText::new("添加监视表达式…")
+                                            .size(11.0)
+                                            .color(pal.text_muted),
+                                    ),
+                            )
+                        })
+                        .inner;
+                    let can_add = !state.watch_input.trim().is_empty();
+                    let (ar, a_resp) = ui.allocate_exact_size(
+                        Vec2::splat(22.0),
+                        if can_add { Sense::click() } else { Sense::hover() },
+                    );
+                    ui.painter().rect_filled(
+                        ar,
+                        Rounding::same(7.0),
+                        if can_add {
+                            if a_resp.hovered() {
+                                pal.accent
+                            } else {
+                                pal.accent_soft
+                            }
+                        } else {
+                            pal.bg_rail
+                        },
+                    );
+                    let a_fg = if can_add {
+                        if a_resp.hovered() {
+                            Color32::WHITE
+                        } else {
+                            pal.accent
+                        }
+                    } else {
+                        pal.text_muted
+                    };
+                    let ag = ui.fonts(|f| {
+                        f.layout_no_wrap("+".to_string(), FontId::proportional(13.0), a_fg)
+                    });
+                    theme::paint_galley_centered(ui.painter(), ar.center(), ag, a_fg);
+                    let submit = can_add
+                        && (a_resp.clicked()
+                            || (w_resp.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter))));
+                    if submit {
+                        let expr = state.watch_input.trim().to_string();
+                        state.watch_input.clear();
+                        actions.push(DebugPanelAction::AddWatch(expr));
+                    }
+                });
+                ui.add_space(4.0);
+                ScrollArea::vertical()
+                    .id_salt("debug_watch_scroll")
+                    .max_height((inner_h - 52.0).max(20.0))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        if state.watches.is_empty() {
+                            ui.label(
+                                RichText::new("输入变量或表达式，每次暂停自动求值 ~")
+                                    .size(11.0)
+                                    .color(pal.text_muted),
+                            );
+                        } else {
+                            for (idx, w) in state.watches.iter().enumerate() {
+                                let (rr, r_resp) = ui.allocate_exact_size(
+                                    Vec2::new(ui.available_width(), 22.0),
+                                    Sense::click(),
+                                );
+                                let hovered = r_resp.hovered() || ui.rect_contains_pointer(rr);
+                                if hovered {
+                                    ui.painter()
+                                        .rect_filled(rr, Rounding::same(6.0), pal.bg_hover);
+                                }
+                                let val_str = w.value.as_deref().unwrap_or("…");
+                                let val_fg = if w.is_error {
+                                    pal.danger
+                                } else if w.value.is_some() {
+                                    pal.text_primary
+                                } else {
+                                    pal.text_muted
+                                };
+                                let line_text = format!("{} = {}", w.expression, val_str);
+                                let lg = ui.fonts(|f| {
+                                    f.layout_no_wrap(line_text, FontId::monospace(11.0), val_fg)
+                                });
+                                let clip = Rect::from_min_max(
+                                    Pos2::new(rr.left() + 6.0, rr.top()),
+                                    Pos2::new((rr.right() - 22.0).max(rr.left() + 6.0), rr.bottom()),
+                                );
+                                theme::paint_galley_left_centered(
+                                    &ui.painter().with_clip_rect(clip),
+                                    rr.left() + 6.0,
+                                    rr.center().y,
+                                    lg,
+                                    val_fg,
+                                );
+
+                                let rm_r = Rect::from_center_size(
+                                    Pos2::new(rr.right() - 10.0, rr.center().y),
+                                    Vec2::splat(16.0),
+                                );
+                                let rm_resp = ui.interact(
+                                    rm_r,
+                                    ui.id().with(("watch_rm", idx)),
+                                    Sense::click(),
+                                );
+                                if hovered || rm_resp.hovered() {
+                                    icons::paint_icon(
+                                        ui.painter(),
+                                        rm_r.shrink(2.0),
+                                        Icon::Close,
+                                        if rm_resp.hovered() {
+                                            pal.danger
+                                        } else {
+                                            pal.text_muted
+                                        },
+                                    );
+                                }
+                                if rm_resp.on_hover_text("移除监视表达式").clicked() {
+                                    actions.push(DebugPanelAction::RemoveWatch(idx));
+                                } else if r_resp
+                                    .on_hover_text("点击复制求值结果")
+                                    .clicked()
+                                {
+                                    if let Some(v) = &w.value {
+                                        actions.push(DebugPanelAction::CopyText {
+                                            text: v.clone(),
+                                            label: "已复制变量值".to_string(),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    });
+            });
         });
     });
 }
@@ -1185,12 +1460,24 @@ fn render_variable(
                 theme::badge(ui, &var.type_name, pal.text_muted, pal.bg_surface);
             }
             ui.label(RichText::new("=").monospace().size(12.0).color(pal.text_muted));
-            ui.label(
-                RichText::new(&var.value)
-                    .monospace()
-                    .size(12.0)
-                    .color(pal.text_primary),
-            );
+            let val_resp = ui
+                .add(
+                    egui::Label::new(
+                        RichText::new(&var.value)
+                            .monospace()
+                            .size(12.0)
+                            .color(pal.text_primary),
+                    )
+                    .sense(Sense::click()),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("点击复制变量值");
+            if val_resp.clicked() {
+                actions.push(DebugPanelAction::CopyText {
+                    text: var.value.clone(),
+                    label: "已复制变量值".to_string(),
+                });
+            }
         });
     }
 }
@@ -1401,6 +1688,131 @@ fn show_breakpoints(
                         actions.push(DebugPanelAction::JumpToLocation {
                             file: bp.file.clone(),
                             line: bp.line,
+                        });
+                    }
+                }
+            });
+    });
+}
+
+fn show_problems(
+    ui: &mut egui::Ui,
+    diagnostics: &[Diagnostic],
+    body_h: f32,
+    pal: &ThemePalette,
+    actions: &mut Vec<DebugPanelAction>,
+) {
+    let inner_h = (body_h - 18.0 - 2.0).max(32.0);
+    inner_card_frame(pal).show(ui, |ui| {
+        ui.set_height(inner_h);
+        ui.set_width(ui.available_width());
+        if diagnostics.is_empty() {
+            let (area_r, _) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), inner_h), Sense::hover());
+            let cy = area_r.center().y;
+            let text_g = ui.fonts(|f| {
+                f.layout_no_wrap(
+                    "当前没有语法错误或警告，代码干干净净 ~".to_string(),
+                    FontId::proportional(12.0),
+                    pal.text_muted,
+                )
+            });
+            let dot_w = 12.0;
+            let gap = 7.0;
+            let total_w = dot_w + gap + text_g.size().x;
+            let x = (area_r.center().x - total_w * 0.5).max(area_r.left());
+            ui.painter()
+                .circle_filled(Pos2::new(x + 5.0, cy), 4.5, pal.success);
+            theme::paint_galley_left_centered(
+                ui.painter(),
+                x + dot_w + gap,
+                cy,
+                text_g,
+                pal.text_muted,
+            );
+            return;
+        }
+
+        ScrollArea::vertical()
+            .id_salt("debug_problems_scroll")
+            .max_height(inner_h)
+            .min_scrolled_height(inner_h)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for diag in diagnostics {
+                    let row_w = ui.available_width();
+                    let (row_r, row_resp) =
+                        ui.allocate_exact_size(Vec2::new(row_w, 26.0), Sense::click());
+                    if row_resp.hovered() {
+                        ui.painter()
+                            .rect_filled(row_r, Rounding::same(6.0), pal.bg_hover);
+                    }
+
+                    let (sev_lbl, sev_fg, sev_bg) = if diag.severity == DiagnosticSeverity::Error {
+                        ("错误", pal.danger, pal.diff_del_bg)
+                    } else {
+                        ("警告", pal.warning, pal.folder_soft)
+                    };
+                    let sev_g = ui.fonts(|f| {
+                        f.layout_no_wrap(sev_lbl.to_string(), FontId::proportional(10.0), sev_fg)
+                    });
+                    let sw = (sev_g.size().x + 12.0).ceil();
+                    let sr = Rect::from_center_size(
+                        Pos2::new(row_r.left() + 6.0 + sw * 0.5, row_r.center().y),
+                        Vec2::new(sw, 18.0),
+                    );
+                    ui.painter().rect_filled(sr, Rounding::same(6.0), sev_bg);
+                    theme::paint_galley_centered(ui.painter(), sr.center(), sev_g, sev_fg);
+
+                    let fname = diag
+                        .file
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("script.py");
+                    let loc_text = format!("{}  L{}:{}", fname, diag.line, diag.col + 1);
+                    let loc_g = ui.fonts(|f| {
+                        f.layout_no_wrap(loc_text, FontId::monospace(11.0), pal.accent)
+                    });
+                    let loc_x = sr.right() + 8.0;
+                    let loc_w = loc_g.size().x;
+                    theme::paint_galley_left_centered(
+                        ui.painter(),
+                        loc_x,
+                        row_r.center().y,
+                        loc_g,
+                        pal.accent,
+                    );
+
+                    let msg_x = loc_x + loc_w + 10.0;
+                    if msg_x + 16.0 < row_r.right() - 6.0 {
+                        let msg_g = ui.fonts(|f| {
+                            f.layout_no_wrap(
+                                diag.message.clone(),
+                                FontId::monospace(11.5),
+                                pal.text_primary,
+                            )
+                        });
+                        let clip = Rect::from_min_max(
+                            Pos2::new(msg_x, row_r.top()),
+                            Pos2::new(row_r.right() - 6.0, row_r.bottom()),
+                        );
+                        theme::paint_galley_left_centered(
+                            &ui.painter().with_clip_rect(clip),
+                            msg_x,
+                            row_r.center().y,
+                            msg_g,
+                            pal.text_primary,
+                        );
+                    }
+
+                    if row_resp
+                        .on_hover_text(format!("{}\n点击跳转到 L{}", diag.file.display(), diag.line))
+                        .clicked()
+                    {
+                        actions.push(DebugPanelAction::JumpToLocation {
+                            file: diag.file.clone(),
+                            line: diag.line,
                         });
                     }
                 }

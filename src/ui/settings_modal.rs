@@ -1041,6 +1041,23 @@ pub fn show(
                                 }
                             });
                         });
+
+                        row_divider(ui, pal);
+
+                        // Row 4: 保存时清理行尾空格 (Q-style pill toggle)
+                        ui.horizontal(|ui| {
+                            ui.set_width(row_w);
+                            ui.set_height(26.0);
+                            ui.label(
+                                RichText::new("保存时清理行尾空格")
+                                    .size(12.5)
+                                    .color(pal.text_primary),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                paint_q_toggle(ui, &mut settings.trim_trailing_whitespace, pal)
+                                    .on_hover_text("按下 Ctrl+S 保存时自动去除每行末尾多余空格与制表符");
+                            });
+                        });
                     });
 
                         }); // end settings body ScrollArea

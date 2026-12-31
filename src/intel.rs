@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
@@ -9,7 +10,10 @@ use std::thread;
 use std::os::windows::process::CommandExt;
 
 use crate::editor::normalize_path;
-use crate::types::{CompletionItem, DefinitionLocation, HoverInfo, SymbolKind};
+use crate::types::{
+    CompletionItem, DefinitionLocation, Diagnostic, DiagnosticSeverity, FileSymbol, HoverInfo,
+    SymbolKind,
+};
 use crate::workspace::is_likely_binary;
 
 /// Windows flag to suppress stray console windows when querying Python `sys.path`.
@@ -297,6 +301,50 @@ impl CodeIntel {
             None => enclosing.name.clone(),
         };
         Some((enclosing.kind, label))
+    }
+
+    /// Returns all top-level and nested structural symbols (`Class`, `Function`, `Method`,
+    /// `Struct`, `Enum`, `Trait`, `Const`) in the current buffer sorted by 1-based line ascending.
+    pub fn file_symbols(&self, file: Option<&Path>, content: &str) -> Vec<FileSymbol> {
+        if content.is_empty() {
+            return Vec::new();
+        }
+        let lang = file
+            .and_then(detect_lang)
+            .unwrap_or(FileLang::Python);
+        let parsed = parse_file_index(
+            file.unwrap_or_else(|| Path::new("<untitled>")),
+            content,
+            lang,
+        );
+
+        let mut out: Vec<FileSymbol> = parsed
+            .symbols
+            .into_iter()
+            .filter(|s| {
+                matches!(
+                    s.kind,
+                    SymbolKind::Class
+                        | SymbolKind::Function
+                        | SymbolKind::Method
+                        | SymbolKind::Struct
+                        | SymbolKind::Enum
+                        | SymbolKind::Trait
+                        | SymbolKind::Const
+                )
+            })
+            .map(|s| FileSymbol {
+                name: s.name,
+                detail: s.signature,
+                kind: s.kind,
+                line: s.line,
+                col: s.col,
+                parent: s.parent_class,
+            })
+            .collect();
+
+        out.sort_by_key(|s| (s.line, s.col));
+        out
     }
 
     /// Extracts the identifier token under `(line_1based, col_0based_chars)`.
@@ -2916,6 +2964,173 @@ fn lookup_python_builtin(name: &str) -> Option<&'static BuiltinDoc> {
     PYTHON_BUILTINS.iter().find(|b| b.name == name)
 }
 
+/// Python one-liner executed via stdin to produce zero-false-positive AST syntax diagnostics
+/// without writing unsaved buffers to disk.
+const PYTHON_AST_CHECK_SCRIPT: &str = r#"import ast, json, sys
+src = sys.stdin.read()
+fname = sys.argv[1] if len(sys.argv) > 1 else '<buffer>'
+try:
+    ast.parse(src, filename=fname)
+    print('[]')
+except SyntaxError as e:
+    line = e.lineno or 1
+    off = e.offset or 1
+    col = max(off - 1, 0)
+    end_off = getattr(e, 'end_offset', None) or off
+    end_col = max(end_off - 1, col + 1)
+    print(json.dumps([{'line': line, 'col': col, 'end_col': end_col, 'severity': 'error', 'message': f'{type(e).__name__}: {e.msg}'}], ensure_ascii=False))
+except Exception as e:
+    print(json.dumps([{'line': 1, 'col': 0, 'end_col': 1, 'severity': 'error', 'message': f'{type(e).__name__}: {e}'}], ensure_ascii=False))
+"#;
+
+/// Runs Python's `ast.parse` synchronously on `content` via UTF-8 stdin (never touching disk).
+/// Returns an empty list for valid syntax or if the Python binary cannot be invoked.
+pub fn check_python_syntax_sync(python_path: &str, file: &Path, content: &str) -> Vec<Diagnostic> {
+    let py = {
+        let t = python_path.trim();
+        if t.is_empty() { "python" } else { t }
+    };
+    let norm_file = normalize_path(file);
+    let fname = norm_file.to_string_lossy().into_owned();
+
+    let mut cmd = Command::new(py);
+    cmd.args(["-c", PYTHON_AST_CHECK_SCRIPT, &fname])
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUTF8", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let Ok(mut child) = cmd.spawn() else {
+        return Vec::new();
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(content.as_bytes());
+    }
+
+    let Ok(output) = child.wait_with_output() else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(stdout.trim()) else {
+        return Vec::new();
+    };
+
+    let mut diags = Vec::with_capacity(items.len());
+    for item in items {
+        let line = item
+            .get("line")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1)
+            .max(1) as usize;
+        let col = item.get("col").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let raw_end = item
+            .get("end_col")
+            .and_then(|v| v.as_u64())
+            .unwrap_or((col + 1) as u64) as usize;
+        let end_col = raw_end.max(col + 1);
+        let severity = match item.get("severity").and_then(|v| v.as_str()) {
+            Some("warning") => DiagnosticSeverity::Warning,
+            _ => DiagnosticSeverity::Error,
+        };
+        let message = item
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("SyntaxError")
+            .to_string();
+
+        diags.push(Diagnostic {
+            file: norm_file.clone(),
+            line,
+            col,
+            end_col,
+            severity,
+            message,
+        });
+    }
+    diags
+}
+
+type SyntaxCheckMessage = (u64, PathBuf, Vec<Diagnostic>);
+
+/// Non-blocking asynchronous Python syntax checker backed by `ast.parse`.
+/// Tracks monotonic check generations so stale results are automatically discarded.
+#[derive(Debug, Default)]
+pub struct SyntaxChecker {
+    gen: u64,
+    checking: bool,
+    rx: Option<Receiver<SyntaxCheckMessage>>,
+}
+
+impl SyntaxChecker {
+    /// Creates an idle `SyntaxChecker`.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Spawns a background check for `content` using `python_path`.
+    /// Returns the monotonic generation ID of the queued check.
+    pub fn request_check(&mut self, python_path: &str, file: PathBuf, content: String) -> u64 {
+        self.gen = self.gen.wrapping_add(1);
+        let current_gen = self.gen;
+        let py = python_path.to_string();
+        let norm_file = normalize_path(&file);
+
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        self.checking = true;
+
+        thread::spawn(move || {
+            let diags = check_python_syntax_sync(&py, &norm_file, &content);
+            let _ = tx.send((current_gen, norm_file, diags));
+        });
+
+        current_gen
+    }
+
+    /// Non-blocking poll returning `Some((file, diagnostics))` only when the latest
+    /// generation's check completes. Stale checks are silently discarded.
+    pub fn poll_results(&mut self) -> Option<(PathBuf, Vec<Diagnostic>)> {
+        let rx = self.rx.as_ref()?;
+        let mut latest: Option<SyntaxCheckMessage> = None;
+        let mut disconnected = false;
+        loop {
+            match rx.try_recv() {
+                Ok(msg) => latest = Some(msg),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+
+        if let Some((gen, file, diags)) = latest {
+            self.rx = None;
+            self.checking = false;
+            if gen == self.gen {
+                return Some((file, diags));
+            }
+        } else if disconnected {
+            self.rx = None;
+            self.checking = false;
+        }
+        None
+    }
+
+    /// Returns whether a syntax check is currently running in the background.
+    pub fn is_checking(&self) -> bool {
+        self.checking
+    }
+}
+
 const COMPLETION_PYTHON_KEYWORDS: &[&str] = &[
     "def", "class", "return", "import", "from", "async", "await", "with", "try", "except",
     "finally", "elif", "else", "for", "while", "yield", "lambda", "True", "False", "None",
@@ -3334,5 +3549,97 @@ impl Engine {
             intel.enclosing_symbol(Some(rs_path), rs_code, 7),
             Some((SymbolKind::Method, "Engine.run".to_string()))
         );
+    }
+
+    #[test]
+    fn test_file_symbols_python_and_rust() {
+        let intel = CodeIntel::new();
+        let py_code = r#"MAX_RETRY = 3
+
+def helper(x: int) -> int:
+    return x
+
+class Service:
+    def start(self) -> None:
+        pass
+
+    async def stop(self) -> None:
+        pass
+"#;
+        let py_syms = intel.file_symbols(Some(Path::new("svc.py")), py_code);
+        let summary: Vec<(&str, SymbolKind, usize, Option<&str>)> = py_syms
+            .iter()
+            .map(|s| (s.name.as_str(), s.kind, s.line, s.parent.as_deref()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("MAX_RETRY", SymbolKind::Const, 1, None),
+                ("helper", SymbolKind::Function, 3, None),
+                ("Service", SymbolKind::Class, 6, None),
+                ("start", SymbolKind::Method, 7, Some("Service")),
+                ("stop", SymbolKind::Method, 10, Some("Service")),
+            ]
+        );
+
+        let rs_code = r#"pub const LIMIT: usize = 10;
+
+pub struct Runner {
+    id: usize,
+}
+
+impl Runner {
+    pub fn run(&self) {}
+}
+"#;
+        let rs_syms = intel.file_symbols(Some(Path::new("runner.rs")), rs_code);
+        let rs_summary: Vec<(&str, SymbolKind, usize, Option<&str>)> = rs_syms
+            .iter()
+            .map(|s| (s.name.as_str(), s.kind, s.line, s.parent.as_deref()))
+            .collect();
+        assert_eq!(
+            rs_summary,
+            vec![
+                ("LIMIT", SymbolKind::Const, 1, None),
+                ("Runner", SymbolKind::Struct, 3, None),
+                ("run", SymbolKind::Method, 8, Some("Runner")),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_python_syntax_checker_valid_and_syntax_error() {
+        let sample_path = Path::new("unsaved_check.py");
+
+        // 1. Valid Chinese UTF-8 Python source -> 0 diagnostics.
+        let valid_src = "# 你好世界\ndef 问候(名字: str) -> str:\n    return f'你好 {名字}'\n";
+        let ok_diags = check_python_syntax_sync("python", sample_path, valid_src);
+        assert!(ok_diags.is_empty(), "expected no errors, got {ok_diags:?}");
+
+        // 2. Missing colon -> 1 Error diagnostic on line 1.
+        let broken_src = "def foo()\n    pass\n";
+        let err_diags = check_python_syntax_sync("python", sample_path, broken_src);
+        assert_eq!(err_diags.len(), 1);
+        assert_eq!(err_diags[0].line, 1);
+        assert_eq!(err_diags[0].severity, DiagnosticSeverity::Error);
+        assert!(err_diags[0].message.contains("SyntaxError"));
+
+        // 3. Async SyntaxChecker polls latest result cleanly.
+        let mut checker = SyntaxChecker::new();
+        checker.request_check("python", sample_path.to_path_buf(), broken_src.to_string());
+        assert!(checker.is_checking());
+
+        let mut received = None;
+        for _ in 0..200 {
+            if let Some(res) = checker.poll_results() {
+                received = Some(res);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        let (_, async_diags) = received.expect("async syntax check should complete");
+        assert!(!checker.is_checking());
+        assert_eq!(async_diags.len(), 1);
+        assert_eq!(async_diags[0].line, 1);
     }
 }
