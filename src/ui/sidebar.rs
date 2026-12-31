@@ -39,7 +39,19 @@ pub enum SidebarAction {
     RequestRename { path: PathBuf },
     RequestDelete { path: PathBuf, is_dir: bool },
     RevealInExplorer { path: PathBuf, is_dir: bool },
-    RunSearch { query: String, case_sensitive: bool },
+    RunSearch {
+        query: String,
+        case_sensitive: bool,
+        whole_word: bool,
+        include_exts: String,
+    },
+    ReplaceInWorkspace {
+        query: String,
+        replacement: String,
+        case_sensitive: bool,
+        whole_word: bool,
+        include_exts: String,
+    },
     Git(GitPanelAction),
 }
 
@@ -49,7 +61,15 @@ pub struct SidebarState {
     pub expanded_dirs: HashSet<PathBuf>,
     pub file_context_menu: Option<FileContextTarget>,
     pub search_query: String,
+    pub search_replace: String,
+    pub search_replace_open: bool,
+    pub search_replace_confirm: bool,
     pub search_case_sensitive: bool,
+    pub search_whole_word: bool,
+    pub search_include_exts: String,
+    pub focus_search_next_frame: bool,
+    pub search_in_progress: bool,
+    pub search_header_label: Option<String>,
     pub search_results: Vec<SearchMatch>,
     pub has_searched: bool,
     pub git: GitPanelState,
@@ -63,7 +83,15 @@ impl Default for SidebarState {
             expanded_dirs: HashSet::new(),
             file_context_menu: None,
             search_query: String::new(),
+            search_replace: String::new(),
+            search_replace_open: false,
+            search_replace_confirm: false,
             search_case_sensitive: false,
+            search_whole_word: false,
+            search_include_exts: String::new(),
+            focus_search_next_frame: false,
+            search_in_progress: false,
+            search_header_label: None,
             search_results: Vec::new(),
             has_searched: false,
             git: GitPanelState::default(),
@@ -740,23 +768,51 @@ fn show_search_tab(
     let mut trigger_search = false;
     theme::input_frame(pal).show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            let (icon_r, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-            icons::paint_icon(ui.painter(), icon_r, Icon::Search, pal.cyan);
+            ui.spacing_mut().item_spacing.x = 5.0;
+            if icons::icon_button(
+                ui,
+                Vec2::splat(18.0),
+                if state.search_replace_open {
+                    Icon::ChevronDown
+                } else {
+                    Icon::ChevronRight
+                },
+                "展开 / 收起全局替换",
+                state.search_replace_open,
+                if state.search_replace_open {
+                    pal.accent
+                } else {
+                    pal.text_muted
+                },
+                pal,
+            )
+            .clicked()
+            {
+                state.search_replace_open = !state.search_replace_open;
+                state.search_replace_confirm = false;
+            }
 
-            let avail = (ui.available_width() - 32.0).max(50.0);
+            let avail = (ui.available_width() - 56.0).max(50.0);
             let resp = ui.add(
                 egui::TextEdit::singleline(&mut state.search_query)
                     .frame(false)
-                    .hint_text(RichText::new("输入关键字并按 Enter…").color(pal.text_muted))
+                    .hint_text(RichText::new("搜索关键字 (Enter)…").color(pal.text_muted))
                     .desired_width(avail),
             );
+            if state.focus_search_next_frame {
+                resp.request_focus();
+                state.focus_search_next_frame = false;
+            }
+            if resp.changed() {
+                state.search_replace_confirm = false;
+                state.search_header_label = None;
+            }
             if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 trigger_search = true;
             }
 
-            // Direct-painted cute Q-style `Aa` toggle chip
-            let (aa_r, aa_resp) = ui.allocate_exact_size(Vec2::new(26.0, 22.0), Sense::click());
+            // Direct-painted cute Q-style `Aa` (Case) toggle chip
+            let (aa_r, aa_resp) = ui.allocate_exact_size(Vec2::new(24.0, 22.0), Sense::click());
             let (aa_bg, aa_fg) = if state.search_case_sensitive {
                 (pal.accent, Color32::WHITE)
             } else if aa_resp.hovered() {
@@ -766,15 +822,36 @@ fn show_search_tab(
             };
             ui.painter()
                 .rect_filled(aa_r, Rounding::same(7.0), aa_bg);
-            ui.painter().text(
-                aa_r.center(),
-                Align2::CENTER_CENTER,
-                "Aa",
-                FontId::proportional(11.0),
-                aa_fg,
-            );
+            let aa_g = ui.fonts(|f| {
+                f.layout_no_wrap("Aa".to_string(), FontId::proportional(10.5), aa_fg)
+            });
+            theme::paint_galley_centered(ui.painter(), aa_r.center(), aa_g, aa_fg);
             if aa_resp.on_hover_text("区分大小写").clicked() {
                 state.search_case_sensitive = !state.search_case_sensitive;
+                state.search_replace_confirm = false;
+                if !state.search_query.is_empty() {
+                    trigger_search = true;
+                }
+            }
+
+            // Direct-painted cute Q-style `W` (Whole Word) toggle chip
+            let (ww_r, ww_resp) = ui.allocate_exact_size(Vec2::new(22.0, 22.0), Sense::click());
+            let (ww_bg, ww_fg) = if state.search_whole_word {
+                (pal.secondary, Color32::WHITE)
+            } else if ww_resp.hovered() {
+                (pal.bg_hover, pal.text_primary)
+            } else {
+                (pal.bg_rail, pal.text_secondary)
+            };
+            ui.painter()
+                .rect_filled(ww_r, Rounding::same(7.0), ww_bg);
+            let ww_g = ui.fonts(|f| {
+                f.layout_no_wrap("W".to_string(), FontId::monospace(10.5), ww_fg)
+            });
+            theme::paint_galley_centered(ui.painter(), ww_r.center(), ww_g, ww_fg);
+            if ww_resp.on_hover_text("全词匹配").clicked() {
+                state.search_whole_word = !state.search_whole_word;
+                state.search_replace_confirm = false;
                 if !state.search_query.is_empty() {
                     trigger_search = true;
                 }
@@ -782,16 +859,174 @@ fn show_search_tab(
         });
     });
 
+    ui.add_space(5.0);
+
+    // Compact extension filter pill (`过滤扩展名`, e.g. py,toml)
+    egui::Frame::none()
+        .fill(pal.bg_editor)
+        .stroke(Stroke::new(1.0_f32, pal.border))
+        .rounding(Rounding::same(9.0))
+        .inner_margin(Margin::symmetric(8.0, 4.0))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(
+                    RichText::new("扩展名")
+                        .size(10.5)
+                        .color(pal.text_muted),
+                );
+                let ext_resp = ui.add(
+                    egui::TextEdit::singleline(&mut state.search_include_exts)
+                        .frame(false)
+                        .font(egui::TextStyle::Monospace)
+                        .hint_text(
+                            RichText::new("如 py,toml（留空搜全部）")
+                                .size(11.0)
+                                .color(pal.text_muted),
+                        )
+                        .desired_width(f32::INFINITY),
+                );
+                if ext_resp.changed() {
+                    state.search_replace_confirm = false;
+                }
+                if ext_resp.lost_focus()
+                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    && !state.search_query.is_empty()
+                {
+                    trigger_search = true;
+                }
+            });
+        });
+
+    // Collapsible Global Replace row
+    if state.search_replace_open {
+        ui.add_space(5.0);
+        egui::Frame::none()
+            .fill(pal.bg_rail)
+            .stroke(Stroke::new(1.0_f32, pal.border))
+            .rounding(Rounding::same(10.0))
+            .inner_margin(Margin::same(6.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    let can_replace =
+                        !state.search_query.trim().is_empty() && !state.search_in_progress;
+                    let btn_w = if state.search_replace_confirm {
+                        78.0
+                    } else {
+                        62.0
+                    };
+                    let in_w = (ui.available_width() - btn_w - 5.0).max(60.0);
+                    egui::Frame::none()
+                        .fill(pal.bg_editor)
+                        .stroke(Stroke::new(1.0_f32, pal.border_strong))
+                        .rounding(Rounding::same(8.0))
+                        .inner_margin(Margin::symmetric(7.0, 3.0))
+                        .show(ui, |ui| {
+                            ui.set_width(in_w - 16.0);
+                            let rep_resp = ui.add(
+                                egui::TextEdit::singleline(&mut state.search_replace)
+                                    .frame(false)
+                                    .font(egui::TextStyle::Monospace)
+                                    .hint_text(
+                                        RichText::new("全局替换为…")
+                                            .size(11.0)
+                                            .color(pal.text_muted),
+                                    )
+                                    .desired_width(f32::INFINITY),
+                            );
+                            if rep_resp.changed() {
+                                state.search_replace_confirm = false;
+                            }
+                        });
+
+                    let (br, b_resp) = ui.allocate_exact_size(
+                        Vec2::new(btn_w, 24.0),
+                        if can_replace {
+                            Sense::click()
+                        } else {
+                            Sense::hover()
+                        },
+                    );
+                    let (bg, fg, lbl) = if !can_replace {
+                        (pal.bg_surface, pal.text_muted, "全部替换")
+                    } else if state.search_replace_confirm {
+                        (
+                            if b_resp.hovered() {
+                                pal.danger.gamma_multiply(0.92)
+                            } else {
+                                pal.danger
+                            },
+                            Color32::WHITE,
+                            "确认替换",
+                        )
+                    } else if b_resp.hovered() {
+                        (pal.accent, Color32::WHITE, "全部替换")
+                    } else {
+                        (pal.accent_soft, pal.accent, "全部替换")
+                    };
+                    ui.painter().rect_filled(br, Rounding::same(8.0), bg);
+                    let bg_g = ui.fonts(|f| {
+                        f.layout_no_wrap(lbl.to_string(), FontId::proportional(11.0), fg)
+                    });
+                    theme::paint_galley_centered(ui.painter(), br.center(), bg_g, fg);
+                    if can_replace && b_resp.clicked() {
+                        if state.search_replace_confirm {
+                            state.search_replace_confirm = false;
+                            action = Some(SidebarAction::ReplaceInWorkspace {
+                                query: state.search_query.clone(),
+                                replacement: state.search_replace.clone(),
+                                case_sensitive: state.search_case_sensitive,
+                                whole_word: state.search_whole_word,
+                                include_exts: state.search_include_exts.clone(),
+                            });
+                        } else {
+                            state.search_replace_confirm = true;
+                        }
+                    }
+                });
+                if state.search_replace_confirm {
+                    ui.add_space(3.0);
+                    let hint = if state.has_searched {
+                        format!(
+                            "将替换当前匹配的 {} 处，再次点击「确认替换」执行",
+                            state.search_results.len()
+                        )
+                    } else {
+                        "再次点击「确认替换」将在整个工作区执行替换".to_string()
+                    };
+                    ui.label(RichText::new(hint).size(10.5).color(pal.danger));
+                }
+            });
+    }
+
     if trigger_search && !state.search_query.is_empty() {
+        state.search_header_label = None;
+        state.search_replace_confirm = false;
         action = Some(SidebarAction::RunSearch {
             query: state.search_query.clone(),
             case_sensitive: state.search_case_sensitive,
+            whole_word: state.search_whole_word,
+            include_exts: state.search_include_exts.clone(),
         });
     }
 
     ui.add_space(8.0);
 
-    if !state.has_searched {
+    if state.search_in_progress {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(
+                RichText::new("后台搜索中…")
+                    .size(11.5)
+                    .color(pal.text_secondary),
+            );
+        });
+        ui.add_space(4.0);
+    }
+
+    if !state.has_searched && !state.search_in_progress {
         egui::Frame::none()
             .fill(pal.bg_rail)
             .stroke(Stroke::new(1.0_f32, pal.border))
@@ -800,7 +1035,7 @@ fn show_search_tab(
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(
-                    RichText::new("输入内容按 Enter，快速定位项目中的代码与注释 ~")
+                    RichText::new("输入内容按 Enter，支持全词匹配、扩展名过滤与全局替换 (Ctrl+Shift+F) ~")
                         .size(11.5)
                         .color(pal.text_muted),
                 );
@@ -809,12 +1044,21 @@ fn show_search_tab(
     }
 
     ui.horizontal(|ui| {
-        theme::badge(
-            ui,
-            &format!("{} 处匹配", state.search_results.len()),
-            pal.cyan,
-            pal.cyan_soft,
-        );
+        if let Some(hdr) = &state.search_header_label {
+            theme::badge(
+                ui,
+                &format!("{} ({})", hdr, state.search_results.len()),
+                pal.secondary,
+                pal.secondary_soft,
+            );
+        } else {
+            theme::badge(
+                ui,
+                &format!("{} 处匹配", state.search_results.len()),
+                pal.cyan,
+                pal.cyan_soft,
+            );
+        }
     });
     ui.add_space(4.0);
 

@@ -1804,13 +1804,81 @@ impl ScriptRunner {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
-        let mut child = cmd.spawn().map_err(|e| {
+        let child = cmd.spawn().map_err(|e| {
             format!(
                 "Failed to spawn '{python_bin} -u {}': {e}",
                 script.display()
             )
         })?;
 
+        self.attach_child(child, script.to_path_buf())
+    }
+
+    /// Run a selected Python code snippet directly via `python -u -c <snippet>`.
+    /// Preserves `PYTHONPATH`, UTF-8 I/O, optional `.env` loading, and streams output
+    /// identically to [`Self::start_python`].
+    pub fn start_python_snippet(
+        &mut self,
+        python_path: &str,
+        snippet: &str,
+        cwd: &Path,
+        load_dotenv: bool,
+    ) -> Result<(), String> {
+        self.stop();
+
+        if snippet.trim().is_empty() {
+            return Err("选中的代码片段为空。".to_string());
+        }
+
+        let python_bin = if python_path.trim().is_empty() {
+            "python"
+        } else {
+            python_path.trim()
+        };
+
+        let dedented = dedent_python_snippet(snippet);
+        let pythonpath = build_pythonpath(cwd, cwd);
+        let dotenv_vars = if load_dotenv {
+            let env_path = cwd.join(".env");
+            if env_path.is_file() {
+                parse_dotenv_file(&env_path)
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+
+        let mut cmd = Command::new(python_bin);
+        cmd.arg("-u")
+            .arg("-c")
+            .arg(&dedented)
+            .current_dir(cwd);
+
+        for (k, v) in &dotenv_vars {
+            cmd.env(k, v);
+        }
+
+        cmd.env("PYTHONPATH", &pythonpath)
+            .env("PYTHONIOENCODING", "utf-8")
+            .env("PYTHONUNBUFFERED", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        #[cfg(windows)]
+        {
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to spawn '{python_bin} -u -c <snippet>': {e}"))?;
+
+        self.attach_child(child, PathBuf::from("<snippet>"))
+    }
+
+    fn attach_child(&mut self, mut child: Child, script_label: PathBuf) -> Result<(), String> {
         let pid = child.id();
         let stdout = child
             .stdout
@@ -1823,7 +1891,7 @@ impl ScriptRunner {
 
         let (tx, rx) = mpsc::channel::<RunEvent>();
         let _ = tx.send(RunEvent::Started {
-            script: script.to_path_buf(),
+            script: script_label,
         });
 
         let started_at = Instant::now();
@@ -1976,6 +2044,181 @@ impl Drop for ScriptRunner {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// Remove common leading indentation from a selected Python snippet (similar to `textwrap.dedent`)
+/// so users can highlight indented lines inside a function or block and run them cleanly.
+fn dedent_python_snippet(snippet: &str) -> String {
+    let normalized = snippet.replace("\r\n", "\n");
+    let lines: Vec<&str> = normalized.lines().collect();
+    let min_indent = lines
+        .iter()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| l.bytes().take_while(|&b| b == b' ' || b == b'\t').count())
+        .min()
+        .unwrap_or(0);
+
+    if min_indent == 0 {
+        return normalized;
+    }
+
+    lines
+        .into_iter()
+        .map(|l| {
+            if l.trim().is_empty() {
+                ""
+            } else {
+                &l[min_indent.min(l.len())..]
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Result returned by [`format_code_with_tool`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormatResult {
+    pub formatted: String,
+    pub tool_name: String,
+}
+
+/// Run an external stdin->stdout formatter command with a bounded timeout (4s) and
+/// `CREATE_NO_WINDOW` on Windows. Returns `Some(stdout)` only if the tool exits 0.
+fn run_stdin_formatter(program: &str, args: &[&str], input: &str) -> Option<String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd.spawn().ok()?;
+    let pid = child.id();
+
+    let mut stdin = child.stdin.take()?;
+    let stdout = child.stdout.take()?;
+
+    // Read stdout on a helper thread while writing stdin to prevent pipe buffer deadlock on large files.
+    let reader_handle = thread::spawn(move || -> Option<String> {
+        let mut out = Vec::new();
+        let mut r = stdout;
+        r.read_to_end(&mut out).ok()?;
+        String::from_utf8(out).ok()
+    });
+
+    if stdin.write_all(input.as_bytes()).is_err() {
+        drop(stdin);
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = reader_handle.join();
+        return None;
+    }
+    drop(stdin);
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut success = false;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                success = status.success();
+                break;
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    terminate_process_tree(pid);
+                    let _ = child.wait();
+                    break;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
+
+    let output = reader_handle.join().ok().flatten();
+    if success {
+        output
+    } else {
+        None
+    }
+}
+
+/// Format source code using an installed external formatter (`ruff` -> `black` for Python;
+/// `rustfmt` for Rust), falling back cleanly to `DocumentTab::basic_format_code`.
+pub fn format_code_with_tool(
+    python_path: &str,
+    file: Option<&Path>,
+    content: &str,
+    tab_size: usize,
+) -> Result<FormatResult, String> {
+    let ext = file
+        .and_then(|p| p.extension())
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let python_bin = if python_path.trim().is_empty() {
+        "python"
+    } else {
+        python_path.trim()
+    };
+
+    if ext == "py" || ext == "pyw" {
+        let filename = file
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("stdin.py");
+
+        if let Some(formatted) =
+            run_stdin_formatter("ruff", &["format", "--stdin-filename", filename, "-"], content)
+        {
+            return Ok(FormatResult {
+                formatted,
+                tool_name: "ruff".to_string(),
+            });
+        }
+
+        if let Some(formatted) = run_stdin_formatter(python_bin, &["-m", "black", "-q", "-"], content)
+        {
+            return Ok(FormatResult {
+                formatted,
+                tool_name: "black".to_string(),
+            });
+        }
+
+        return Ok(FormatResult {
+            formatted: crate::editor::DocumentTab::basic_format_code(content, true, tab_size),
+            tool_name: "内置格式化".to_string(),
+        });
+    }
+
+    if ext == "rs" {
+        if let Some(formatted) = run_stdin_formatter("rustfmt", &["--edition", "2021"], content) {
+            return Ok(FormatResult {
+                formatted,
+                tool_name: "rustfmt".to_string(),
+            });
+        }
+
+        return Ok(FormatResult {
+            formatted: crate::editor::DocumentTab::basic_format_code(content, false, tab_size),
+            tool_name: "内置格式化".to_string(),
+        });
+    }
+
+    Ok(FormatResult {
+        formatted: crate::editor::DocumentTab::basic_format_code(content, false, tab_size),
+        tool_name: "内置格式化".to_string(),
+    })
 }
 
 fn stream_pipe_utf8<R: Read>(mut reader: R, is_stderr: bool, tx: mpsc::Sender<RunEvent>) {
@@ -2789,5 +3032,110 @@ print('TOTAL:', total)
             None
         );
         assert_eq!(parse_traceback_location("total: 42", None), None);
+    }
+
+    #[test]
+    fn test_script_runner_python_snippet_utf8_and_dotenv() {
+        let python = find_debugpy_python()
+            .expect("Python must be installed for ScriptRunner snippet integration test");
+
+        let unique = format!(
+            "litepy_snippet_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(".env"), "SNIPPET_TOKEN=小派42\n").unwrap();
+
+        // Indented 2-line snippet to also verify dedent works cleanly
+        let snippet = "    import os\n    print('片段输出:', os.environ.get('SNIPPET_TOKEN'), 6 * 7)\n";
+
+        let mut runner = ScriptRunner::new();
+        runner
+            .start_python_snippet(&python, snippet, &root, true)
+            .expect("start_python_snippet failed");
+        assert!(runner.is_running());
+
+        let mut stdout_buf = String::new();
+        let mut stderr_buf = String::new();
+        let mut exit_code: Option<Option<i32>> = None;
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline && exit_code.is_none() {
+            for ev in runner.poll_events() {
+                match ev {
+                    RunEvent::Output { is_stderr, text } => {
+                        if is_stderr {
+                            stderr_buf.push_str(&text);
+                        } else {
+                            stdout_buf.push_str(&text);
+                        }
+                    }
+                    RunEvent::Exited { code, .. } => {
+                        exit_code = Some(code);
+                    }
+                    RunEvent::Error(e) => {
+                        let _ = std::fs::remove_dir_all(&root);
+                        panic!("Unexpected snippet runner error: {e}");
+                    }
+                    _ => {}
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        runner.stop();
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(
+            exit_code,
+            Some(Some(0)),
+            "Expected exit code 0; stderr was: {stderr_buf:?}"
+        );
+        assert!(
+            stdout_buf.contains("片段输出: 小派42 42"),
+            "Expected UTF-8 snippet + .env output, got: {stdout_buf:?}"
+        );
+    }
+
+    #[test]
+    fn test_format_code_with_tool_python_and_rust() {
+        let python = find_debugpy_python().unwrap_or_else(|| "python".to_string());
+
+        let messy_py = "def foo():\n\tx = 1   \n\n\n\n    return x  ";
+        let py_res = format_code_with_tool(&python, Some(Path::new("demo.py")), messy_py, 4)
+            .expect("python format_code_with_tool failed");
+        assert!(
+            !py_res.formatted.is_empty(),
+            "Formatted Python must not be empty"
+        );
+        assert!(
+            matches!(py_res.tool_name.as_str(), "ruff" | "black" | "内置格式化"),
+            "Unexpected Python formatter tool_name: {}",
+            py_res.tool_name
+        );
+        assert!(
+            !py_res.formatted.contains("1   "),
+            "Trailing whitespace should be stripped: {:?}",
+            py_res.formatted
+        );
+        assert!(
+            py_res.formatted.ends_with('\n'),
+            "Formatted output should end with newline"
+        );
+
+        let messy_rs = "fn   main()  {  let x=1;   println!(\"{}\", x);  }\n";
+        let rs_res = format_code_with_tool(&python, Some(Path::new("demo.rs")), messy_rs, 4)
+            .expect("rust format_code_with_tool failed");
+        assert!(!rs_res.formatted.is_empty());
+        assert!(
+            matches!(rs_res.tool_name.as_str(), "rustfmt" | "内置格式化"),
+            "Unexpected Rust formatter tool_name: {}",
+            rs_res.tool_name
+        );
     }
 }

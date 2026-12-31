@@ -1,6 +1,6 @@
 use crate::types::{
-    detect_default_git, GitCommitInfo, GitFileEntry, GitFileStatus, GitRepoSnapshot, GitStashEntry,
-    GutterDiffKind,
+    detect_default_git, GitBlameInfo, GitCommitInfo, GitFileEntry, GitFileStatus, GitRepoSnapshot,
+    GitStashEntry, GutterDiffKind,
 };
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, OnceLock, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -648,6 +649,32 @@ impl GitClient {
         parse_gutter_diff_hunks(&out.stdout)
     }
 
+    /// Queries line-level Git blame (`git blame -L N,N --porcelain -- <rel_path>`)
+    /// for `line_1based`. Returns `None` quietly on untracked files, unborn repos, or out-of-range lines.
+    pub fn blame_line(
+        repo_root: &Path,
+        rel_path: &str,
+        line_1based: usize,
+    ) -> Option<GitBlameInfo> {
+        let rel = rel_path.trim();
+        if rel.is_empty() || line_1based == 0 {
+            return None;
+        }
+        if !Self::has_head(repo_root).ok()? {
+            return None;
+        }
+        let range = format!("{line_1based},{line_1based}");
+        let out = run_git(repo_root, &["blame", "-L", &range, "--porcelain", "--", rel]).ok()?;
+        if !out.success || out.stdout.trim().is_empty() {
+            return None;
+        }
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        parse_blame_porcelain(&out.stdout, now_unix)
+    }
+
     /// Updates an existing remote URL (`git remote set-url`) or adds the remote (`git remote add`).
     pub fn set_remote_url(
         repo_root: &Path,
@@ -780,6 +807,11 @@ pub enum GitTaskResult {
     GutterDiff {
         path: PathBuf,
         marks: BTreeMap<usize, GutterDiffKind>,
+    },
+    BlameLine {
+        path: PathBuf,
+        line: usize,
+        info: Option<GitBlameInfo>,
     },
 }
 
@@ -956,6 +988,18 @@ impl GitWorker {
         });
     }
 
+    pub fn request_blame_line(&self, repo_root: PathBuf, full_path: PathBuf, line: usize) {
+        self.spawn_task(move |tx| {
+            let info = relative_git_path(&repo_root, &full_path)
+                .and_then(|rel| GitClient::blame_line(&repo_root, &rel, line));
+            let _ = tx.send(GitTaskResult::BlameLine {
+                path: full_path,
+                line,
+                info,
+            });
+        });
+    }
+
     fn spawn_mutating_action<F>(&self, action_name: &'static str, repo_root: PathBuf, op: F)
     where
         F: FnOnce(&Path) -> Result<String, String> + Send + 'static,
@@ -983,6 +1027,85 @@ impl GitWorker {
             task(&tx);
         });
     }
+}
+
+/// Parses `git blame -L N,N --porcelain` output into [`GitBlameInfo`].
+pub fn parse_blame_porcelain(output: &str, now_unix_secs: i64) -> Option<GitBlameInfo> {
+    let mut lines = output.lines();
+    let first_line = lines.next()?;
+    let first_line = first_line.strip_suffix('\r').unwrap_or(first_line);
+    let full_hash = first_line.split_whitespace().next()?;
+    if full_hash.len() < 7 || !full_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+
+    let short_hash = full_hash[..7].to_string();
+    if full_hash.starts_with("00000000") {
+        return Some(GitBlameInfo {
+            hash: short_hash,
+            author: "未提交的修改".to_string(),
+            relative_time: "刚刚".to_string(),
+            summary: "尚未提交的本地改动".to_string(),
+            is_uncommitted: true,
+        });
+    }
+
+    let mut author = String::new();
+    let mut author_time: Option<i64> = None;
+    let mut summary = String::new();
+
+    for raw_line in lines {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.starts_with('\t') {
+            break;
+        }
+        if let Some(rest) = line.strip_prefix("author ") {
+            author = rest.trim().to_string();
+        } else if let Some(rest) = line.strip_prefix("author-time ") {
+            author_time = rest.trim().parse::<i64>().ok();
+        } else if let Some(rest) = line.strip_prefix("summary ") {
+            summary = rest.trim().to_string();
+        }
+    }
+
+    if author.is_empty() {
+        author = "未知作者".to_string();
+    }
+    let relative_time = author_time
+        .map(|ts| format_relative_time_zh(now_unix_secs.saturating_sub(ts)))
+        .unwrap_or_else(|| "刚刚".to_string());
+
+    Some(GitBlameInfo {
+        hash: short_hash,
+        author,
+        relative_time,
+        summary,
+        is_uncommitted: false,
+    })
+}
+
+fn format_relative_time_zh(diff_secs: i64) -> String {
+    if diff_secs < 60 {
+        return "刚刚".to_string();
+    }
+    let mins = diff_secs / 60;
+    if mins < 60 {
+        return format!("{mins} 分钟前");
+    }
+    let hours = mins / 60;
+    if hours < 24 {
+        return format!("{hours} 小时前");
+    }
+    let days = hours / 24;
+    if days < 30 {
+        return format!("{days} 天前");
+    }
+    let months = days / 30;
+    if months < 12 {
+        return format!("{months} 个月前");
+    }
+    let years = days / 365;
+    format!("{} 年前", years.max(1))
 }
 
 /// Parses unified diff hunk headers (`@@ -old_start[,old_count] +new_start[,new_count] @@`)
@@ -2241,5 +2364,121 @@ index 1111111..2222222 100644
         let (got_path, got_marks) = received.expect("GitWorker should return GutterDiff");
         assert_eq!(got_path, demo_path);
         assert_eq!(got_marks, real_marks);
+    }
+
+    #[test]
+    fn test_parse_blame_porcelain_and_real_repo() {
+        // Pure parser: committed line with relative time formatting
+        let committed_sample = "\
+a1b2c3d4e5f60718293a4b5c6d7e8f9012345678 1 1 1\n\
+author Alice\n\
+author-mail <alice@example.com>\n\
+author-time 1700000000\n\
+author-tz +0800\n\
+committer Alice\n\
+committer-mail <alice@example.com>\n\
+committer-time 1700000000\n\
+committer-tz +0800\n\
+summary feat: add blame parser\n\
+filename src/git.rs\n\
+\tlet x = 1;\n";
+
+        let info_hours = parse_blame_porcelain(committed_sample, 1700000000 + 7200)
+            .expect("committed blame should parse");
+        assert_eq!(info_hours.hash, "a1b2c3d");
+        assert_eq!(info_hours.author, "Alice");
+        assert_eq!(info_hours.relative_time, "2 小时前");
+        assert_eq!(info_hours.summary, "feat: add blame parser");
+        assert!(!info_hours.is_uncommitted);
+
+        assert_eq!(format_relative_time_zh(15), "刚刚");
+        assert_eq!(format_relative_time_zh(300), "5 分钟前");
+        assert_eq!(format_relative_time_zh(3 * 86400), "3 天前");
+        assert_eq!(format_relative_time_zh(70 * 86400), "2 个月前");
+        assert_eq!(format_relative_time_zh(400 * 86400), "1 年前");
+
+        // Pure parser: uncommitted line (all zeros hash)
+        let uncommitted_sample = "\
+0000000000000000000000000000000000000000 2 2 1\n\
+author Not Committed Yet\n\
+author-time 1700000500\n\
+summary Version of demo.py from demo.py\n\
+\tx = 2\n";
+        let info_uncommitted = parse_blame_porcelain(uncommitted_sample, 1700000600)
+            .expect("uncommitted blame should parse");
+        assert!(info_uncommitted.is_uncommitted);
+        assert_eq!(info_uncommitted.author, "未提交的修改");
+        assert_eq!(info_uncommitted.relative_time, "刚刚");
+        assert_eq!(info_uncommitted.summary, "尚未提交的本地改动");
+
+        // Real temp repo test: commit 3 lines, modify line 2 locally, check line 1 vs line 2
+        let dir = TempDirGuard::new("blame_line");
+        let repo = dir.path();
+        assert!(run_git(repo, &["init"]).unwrap().success);
+        assert!(run_git(repo, &["config", "user.name", "LitePy Blamer"])
+            .unwrap()
+            .success);
+        assert!(
+            run_git(repo, &["config", "user.email", "blamer@litepy.local"])
+                .unwrap()
+                .success
+        );
+        assert!(run_git(repo, &["config", "commit.gpgsign", "false"])
+            .unwrap()
+            .success);
+        assert!(run_git(repo, &["config", "core.autocrlf", "false"])
+            .unwrap()
+            .success);
+
+        let demo_path = repo.join("demo.py");
+        std::fs::write(&demo_path, "line_one = 1\nline_two = 2\nline_three = 3\n").unwrap();
+        // Unborn repo returns None cleanly
+        assert!(GitClient::blame_line(repo, "demo.py", 1).is_none());
+
+        GitClient::stage_all(repo).unwrap();
+        GitClient::commit(repo, "init demo for blame").unwrap();
+
+        // Untracked file returns None cleanly
+        std::fs::write(repo.join("untracked.py"), "u = 1\n").unwrap();
+        assert!(GitClient::blame_line(repo, "untracked.py", 1).is_none());
+
+        // Modify line 2 without committing
+        std::fs::write(&demo_path, "line_one = 1\nline_two = 222\nline_three = 3\n").unwrap();
+
+        let line1 = GitClient::blame_line(repo, "demo.py", 1)
+            .expect("line 1 should return committed blame");
+        assert!(!line1.is_uncommitted);
+        assert_eq!(line1.author, "LitePy Blamer");
+        assert_eq!(line1.summary, "init demo for blame");
+        assert_eq!(line1.hash.len(), 7);
+
+        let line2 = GitClient::blame_line(repo, "demo.py", 2)
+            .expect("line 2 should return uncommitted blame");
+        assert!(line2.is_uncommitted);
+        assert_eq!(line2.author, "未提交的修改");
+
+        // Out-of-range line returns None cleanly
+        assert!(GitClient::blame_line(repo, "demo.py", 99).is_none());
+
+        // Verify GitWorker::request_blame_line roundtrip
+        let worker = GitWorker::new();
+        worker.request_blame_line(repo.to_path_buf(), demo_path.clone(), 1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut received = None;
+        while Instant::now() < deadline {
+            for res in worker.poll_results() {
+                if let GitTaskResult::BlameLine { path, line, info } = res {
+                    received = Some((path, line, info));
+                }
+            }
+            if received.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let (got_path, got_line, got_info) = received.expect("GitWorker should return BlameLine");
+        assert_eq!(got_path, demo_path);
+        assert_eq!(got_line, 1);
+        assert_eq!(got_info.unwrap().summary, "init demo for blame");
     }
 }

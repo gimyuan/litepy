@@ -12,7 +12,7 @@ use std::os::windows::process::CommandExt;
 use crate::editor::normalize_path;
 use crate::types::{
     CompletionItem, DefinitionLocation, Diagnostic, DiagnosticSeverity, FileSymbol, HoverInfo,
-    SymbolKind,
+    SearchMatch, SymbolKind,
 };
 use crate::workspace::is_likely_binary;
 
@@ -345,6 +345,129 @@ impl CodeIntel {
 
         out.sort_by_key(|s| (s.line, s.col));
         out
+    }
+
+    /// Finds all code references to the identifier under `(line_1based, col_0based_chars)`
+    /// across the current buffer and all indexed workspace files, skipping comments and strings.
+    /// Returns `Some((symbol_name, matches))` with current file first, then workspace files
+    /// sorted alphabetically by path and line.
+    pub fn find_references(
+        &mut self,
+        current_file: Option<&Path>,
+        content: &str,
+        line_1based: usize,
+        col_0based_chars: usize,
+        max_results: usize,
+    ) -> Option<(String, Vec<SearchMatch>)> {
+        if max_results == 0 {
+            return None;
+        }
+        let hit = Self::token_at(content, line_1based, col_0based_chars)?;
+        let symbol = hit.name;
+        let current_norm = current_file.map(normalize_path);
+        let current_lang = current_file
+            .and_then(detect_lang)
+            .unwrap_or(FileLang::Python);
+
+        let mut results = Vec::new();
+
+        // 1. Scan current live buffer first so unsaved edits are reflected accurately.
+        let current_path_display = current_norm
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("<untitled>"));
+        scan_code_references(
+            &current_path_display,
+            content,
+            current_lang,
+            &symbol,
+            max_results,
+            &mut results,
+        );
+
+        // 2. Scan all other indexed workspace files in deterministic alphabetical path order.
+        let mut other_paths: Vec<(PathBuf, FileLang)> = self
+            .files
+            .iter()
+            .filter_map(|(path, idx)| {
+                if current_norm.as_ref() == Some(path) {
+                    return None;
+                }
+                if idx.lang != current_lang {
+                    return None;
+                }
+                Some((path.clone(), idx.lang))
+            })
+            .collect();
+        other_paths.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (path, lang) in other_paths {
+            if results.len() >= max_results {
+                break;
+            }
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() > MAX_INDEX_FILE_SIZE {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            if is_likely_binary(&bytes) {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            scan_code_references(&path, &text, lang, &symbol, max_results, &mut results);
+        }
+
+        Some((symbol, results))
+    }
+
+    /// Safely renames all whole-word code occurrences of `old_name` to `new_name` in a buffer,
+    /// skipping comments and string literals. Returns `(updated_content, replace_count)`.
+    pub fn rename_in_buffer(
+        content: &str,
+        extension: &str,
+        old_name: &str,
+        new_name: &str,
+    ) -> Result<(String, usize), String> {
+        let new_trimmed = new_name.trim();
+        if new_trimmed.is_empty() {
+            return Err("新符号名不能为空".to_string());
+        }
+        let mut new_chars = new_trimmed.chars();
+        let first = new_chars.next().unwrap();
+        if !(first.is_alphabetic() || first == '_') || !new_chars.all(is_ident_char) {
+            return Err("新符号名必须是合法标识符（以字母或下划线开头，仅含字母/数字/下划线）".to_string());
+        }
+        if new_trimmed == old_name {
+            return Err("新符号名与原名称相同".to_string());
+        }
+        if old_name.is_empty() {
+            return Err("原符号名不能为空".to_string());
+        }
+
+        let ext = extension.trim_start_matches('.').to_ascii_lowercase();
+        let lang = match ext.as_str() {
+            "rs" | "js" | "ts" | "jsx" | "tsx" | "c" | "cpp" | "go" | "java" => FileLang::Rust,
+            _ => FileLang::Python,
+        };
+
+        let spans = find_code_identifier_spans(content, lang, old_name);
+        if spans.is_empty() {
+            return Ok((content.to_string(), 0));
+        }
+
+        let mut out = String::with_capacity(content.len());
+        let mut last = 0usize;
+        let count = spans.len();
+        for (start, end) in spans {
+            out.push_str(&content[last..start]);
+            out.push_str(new_trimmed);
+            last = end;
+        }
+        out.push_str(&content[last..]);
+        Ok((out, count))
     }
 
     /// Extracts the identifier token under `(line_1based, col_0based_chars)`.
@@ -1610,6 +1733,191 @@ fn detect_lang(path: &Path) -> Option<FileLang> {
 
 fn is_ident_char(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_'
+}
+
+/// Scans `content` for exact whole-word code occurrences of `target`, skipping comments
+/// (`#` for Python, `//` and `/* ... */` for Rust) and single/double/triple-quoted strings.
+/// Returns byte ranges `(start_byte, end_byte)` in ascending order.
+fn find_code_identifier_spans(content: &str, lang: FileLang, target: &str) -> Vec<(usize, usize)> {
+    if target.is_empty() || content.is_empty() {
+        return Vec::new();
+    }
+
+    let chars: Vec<(usize, char)> = content.char_indices().collect();
+    let len = chars.len();
+    let mut spans = Vec::new();
+
+    let mut i = 0usize;
+    let mut in_block_comment = false;
+    let mut py_triple_quote: Option<char> = None;
+
+    while i < len {
+        let (byte_pos, ch) = chars[i];
+
+        // 1. Inside Python triple-quoted string (`"""..."""` or `'''...'''`).
+        if let Some(q) = py_triple_quote {
+            if ch == '\\' {
+                i += 2;
+                continue;
+            }
+            if ch == q
+                && i + 2 < len
+                && chars[i + 1].1 == q
+                && chars[i + 2].1 == q
+            {
+                py_triple_quote = None;
+                i += 3;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+
+        // 2. Inside Rust block comment (`/* ... */`).
+        if in_block_comment {
+            if ch == '*' && i + 1 < len && chars[i + 1].1 == '/' {
+                in_block_comment = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+
+        // 3. Start of comments.
+        if lang == FileLang::Python && ch == '#' {
+            while i < len && chars[i].1 != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if lang == FileLang::Rust && ch == '/' && i + 1 < len {
+            if chars[i + 1].1 == '/' {
+                while i < len && chars[i].1 != '\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if chars[i + 1].1 == '*' {
+                in_block_comment = true;
+                i += 2;
+                continue;
+            }
+        }
+
+        // 4. Start of string literals.
+        if lang == FileLang::Python && (ch == '"' || ch == '\'') {
+            if i + 2 < len && chars[i + 1].1 == ch && chars[i + 2].1 == ch {
+                py_triple_quote = Some(ch);
+                i += 3;
+                continue;
+            }
+            let quote = ch;
+            i += 1;
+            while i < len {
+                let c = chars[i].1;
+                if c == '\\' {
+                    i += 2;
+                    continue;
+                }
+                if c == quote || c == '\n' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if lang == FileLang::Rust && ch == '"' {
+            i += 1;
+            while i < len {
+                let c = chars[i].1;
+                if c == '\\' {
+                    i += 2;
+                    continue;
+                }
+                if c == '"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        // 5. Identifier token scan.
+        if ch.is_alphabetic() || ch == '_' {
+            let start_byte = byte_pos;
+            let mut end_idx = i + 1;
+            while end_idx < len && is_ident_char(chars[end_idx].1) {
+                end_idx += 1;
+            }
+            let end_byte = if end_idx < len {
+                chars[end_idx].0
+            } else {
+                content.len()
+            };
+            if &content[start_byte..end_byte] == target {
+                spans.push((start_byte, end_byte));
+            }
+            i = end_idx;
+            continue;
+        }
+
+        i += 1;
+    }
+
+    spans
+}
+
+fn scan_code_references(
+    file: &Path,
+    content: &str,
+    lang: FileLang,
+    symbol: &str,
+    max_results: usize,
+    out: &mut Vec<SearchMatch>,
+) {
+    if out.len() >= max_results {
+        return;
+    }
+    let spans = find_code_identifier_spans(content, lang, symbol);
+    if spans.is_empty() {
+        return;
+    }
+
+    // Build line start byte offsets once for O(log L) byte-offset -> (line, col, line_text).
+    let mut line_starts = vec![0usize];
+    for (b_idx, ch) in content.char_indices() {
+        if ch == '\n' {
+            line_starts.push(b_idx + 1);
+        }
+    }
+
+    for (start_byte, _end_byte) in spans {
+        if out.len() >= max_results {
+            break;
+        }
+        let line_idx = match line_starts.binary_search(&start_byte) {
+            Ok(i) => i,
+            Err(i) => i.saturating_sub(1),
+        };
+        let line_start = line_starts[line_idx];
+        let line_end = line_starts
+            .get(line_idx + 1)
+            .map(|&n| n.saturating_sub(1))
+            .unwrap_or(content.len());
+        let line_clean = content[line_start..line_end].trim_end_matches('\r');
+        let col_1based = content[line_start..start_byte].chars().count() + 1;
+        let line_text: String = line_clean.chars().take(400).collect();
+
+        out.push(SearchMatch {
+            file: file.to_path_buf(),
+            line: line_idx + 1,
+            column: col_1based,
+            line_text,
+        });
+    }
 }
 
 fn is_in_comment_or_string(chars: &[char], target_idx: usize) -> bool {
@@ -3641,5 +3949,61 @@ impl Runner {
         assert!(!checker.is_checking());
         assert_eq!(async_diags.len(), 1);
         assert_eq!(async_diags[0].line, 1);
+    }
+
+    #[test]
+    fn test_find_references_and_rename_in_buffer_skips_comments_and_strings() {
+        let dir = make_temp_dir("refs_rename");
+        let a_py = dir.join("a.py");
+        let b_py = dir.join("b.py");
+
+        let a_code = r#""""compute docstring"""
+def compute(x):
+    # compute in comment
+    label = "compute"
+    return compute_other(x) + compute(x - 1)
+"#;
+        let b_code = "from a import compute\nval = compute(5)\n# compute ignored\n";
+        fs::write(&a_py, a_code).unwrap();
+        fs::write(&b_py, b_code).unwrap();
+
+        let mut intel = CodeIntel::new();
+        intel.index_workspace(&dir);
+
+        // Cursor on `compute` at line 2 col 5 in a.py.
+        let (sym, refs) = intel
+            .find_references(Some(&a_py), a_code, 2, 5, 100)
+            .expect("find references");
+        assert_eq!(sym, "compute");
+        // a.py has 2 code matches (line 2 `def compute`, line 5 `compute(x - 1)`), skipping docstring/comment/string/compute_other.
+        // b.py has 2 code matches (line 1 `import compute`, line 2 `compute(5)`), skipping comment.
+        assert_eq!(refs.len(), 4);
+        assert_eq!(refs[0].file, normalize_path(&a_py));
+        assert_eq!(refs[0].line, 2);
+        assert_eq!(refs[1].file, normalize_path(&a_py));
+        assert_eq!(refs[1].line, 5);
+        assert_eq!(refs[2].file, normalize_path(&b_py));
+        assert_eq!(refs[2].line, 1);
+        assert_eq!(refs[3].file, normalize_path(&b_py));
+        assert_eq!(refs[3].line, 2);
+
+        // Safe buffer rename skips docstring, comment, string literal, and `compute_other`.
+        let (renamed, count) =
+            CodeIntel::rename_in_buffer(a_code, "py", "compute", "calc_value").expect("rename");
+        assert_eq!(count, 2);
+        assert!(renamed.contains("\"\"\"compute docstring\"\"\""));
+        assert!(renamed.contains("# compute in comment"));
+        assert!(renamed.contains("label = \"compute\""));
+        assert!(renamed.contains("compute_other(x)"));
+        assert!(renamed.contains("def calc_value(x):"));
+        assert!(renamed.contains("calc_value(x - 1)"));
+
+        // Identifier validation errors cleanly.
+        assert!(CodeIntel::rename_in_buffer(a_code, "py", "compute", "").is_err());
+        assert!(CodeIntel::rename_in_buffer(a_code, "py", "compute", "1bad").is_err());
+        assert!(CodeIntel::rename_in_buffer(a_code, "py", "compute", "bad-name").is_err());
+        assert!(CodeIntel::rename_in_buffer(a_code, "py", "compute", "compute").is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -47,6 +47,8 @@ pub struct AppSettings {
     pub run_args: String,
     pub load_dotenv: bool,
     pub trim_trailing_whitespace: bool,
+    pub show_indent_guides: bool,
+    pub show_git_blame: bool,
 }
 
 impl Default for AppSettings {
@@ -59,6 +61,8 @@ impl Default for AppSettings {
             run_args: String::new(),
             load_dotenv: true,
             trim_trailing_whitespace: true,
+            show_indent_guides: true,
+            show_git_blame: true,
         }
     }
 }
@@ -287,6 +291,15 @@ pub struct GitStashEntry {
     pub index: usize,
     pub reference: String,
     pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitBlameInfo {
+    pub hash: String,
+    pub author: String,
+    pub relative_time: String,
+    pub summary: String,
+    pub is_uncommitted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]

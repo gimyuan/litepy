@@ -1058,6 +1058,33 @@ pub fn show(
                                     .on_hover_text("按下 Ctrl+S 保存时自动去除每行末尾多余空格与制表符");
                             });
                         });
+
+                        row_divider(ui, pal);
+
+                        // Row 5: 缩进参考线 & 显示 Git Blame (compact 2-toggle row)
+                        ui.horizontal(|ui| {
+                            ui.set_width(row_w);
+                            ui.set_height(26.0);
+                            ui.label(
+                                RichText::new("缩进参考线")
+                                    .size(12.5)
+                                    .color(pal.text_primary),
+                            );
+                            ui.add_space(6.0);
+                            paint_q_toggle(ui, &mut settings.show_indent_guides, pal)
+                                .on_hover_text("在代码缩进空白区绘制柔和竖向参考线");
+
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                paint_q_toggle(ui, &mut settings.show_git_blame, pal)
+                                    .on_hover_text("在面包屑栏右侧显示当前光标行的 Git Blame 作者与提交信息");
+                                ui.label(
+                                    RichText::new("显示 Git Blame")
+                                        .size(12.5)
+                                        .color(pal.text_primary),
+                                );
+                            });
+                        });
                     });
 
                         }); // end settings body ScrollArea

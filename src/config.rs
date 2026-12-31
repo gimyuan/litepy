@@ -64,6 +64,12 @@ pub struct PersistedConfig {
     pub load_dotenv: bool,
     #[serde(default = "default_true")]
     pub trim_trailing_whitespace: bool,
+    #[serde(default = "default_true")]
+    pub show_indent_guides: bool,
+    #[serde(default = "default_true")]
+    pub show_git_blame: bool,
+    #[serde(default)]
+    pub recent_folders: Vec<PathBuf>,
     #[serde(default)]
     pub last_open_tabs: Vec<PathBuf>,
     #[serde(default)]
@@ -96,6 +102,9 @@ impl Default for PersistedConfig {
             run_args: app.run_args,
             load_dotenv: app.load_dotenv,
             trim_trailing_whitespace: app.trim_trailing_whitespace,
+            show_indent_guides: app.show_indent_guides,
+            show_git_blame: app.show_git_blame,
+            recent_folders: Vec::new(),
             last_open_tabs: Vec::new(),
             last_active_tab: None,
             word_wrap: false,
@@ -104,6 +113,32 @@ impl Default for PersistedConfig {
             sidebar_width: default_sidebar_width(),
             bottom_panel_visible: true,
         }
+    }
+}
+
+/// Records a folder at the front of `list`, deduplicating case-insensitively on Windows
+/// and truncating to `max_items`.
+#[allow(dead_code)]
+pub fn record_recent_folder(list: &mut Vec<PathBuf>, folder: PathBuf, max_items: usize) {
+    if max_items == 0 {
+        list.clear();
+        return;
+    }
+    #[cfg(windows)]
+    let norm = |p: &Path| {
+        p.to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    };
+    #[cfg(not(windows))]
+    let norm = |p: &Path| p.to_string_lossy().trim_end_matches('/').to_string();
+
+    let target = norm(&folder);
+    list.retain(|existing| norm(existing) != target);
+    list.insert(0, folder);
+    if list.len() > max_items {
+        list.truncate(max_items);
     }
 }
 
@@ -212,6 +247,12 @@ mod tests {
             run_args: "--port 8080 --env \"测试\"".to_string(),
             load_dotenv: false,
             trim_trailing_whitespace: false,
+            show_indent_guides: false,
+            show_git_blame: false,
+            recent_folders: vec![
+                PathBuf::from(r"F:\学习\编辑器\测试项目"),
+                PathBuf::from(r"D:\Projects\Demo"),
+            ],
             last_open_tabs: vec![
                 PathBuf::from(r"F:\学习\编辑器\测试项目\main.py"),
                 PathBuf::from(r"F:\学习\编辑器\测试项目\utils\中文.py"),
@@ -282,6 +323,9 @@ mod tests {
         assert_eq!(loaded.run_args, "");
         assert!(loaded.load_dotenv);
         assert!(loaded.trim_trailing_whitespace);
+        assert!(loaded.show_indent_guides);
+        assert!(loaded.show_git_blame);
+        assert!(loaded.recent_folders.is_empty());
         assert!(loaded.last_open_tabs.is_empty());
         assert_eq!(loaded.last_active_tab, None);
         assert!(!loaded.word_wrap);
@@ -340,5 +384,36 @@ mod tests {
         assert_eq!(OpenFolderBehavior::CurrentWindow.label(), "当前会话");
         assert_eq!(OpenFolderBehavior::NewWindow.label(), "新会话");
         assert_eq!(OpenFolderBehavior::Ask.label(), "每次询问");
+    }
+
+    #[test]
+    fn test_record_recent_folder_dedup_and_cap() {
+        let mut recent = vec![
+            PathBuf::from(r"F:\Work\Alpha"),
+            PathBuf::from(r"F:\Work\Beta"),
+            PathBuf::from(r"F:\Work\Gamma"),
+        ];
+
+        // Case-insensitive & trailing-slash deduplication moves item to front.
+        record_recent_folder(&mut recent, PathBuf::from(r"f:\work\beta\"), 3);
+        assert_eq!(
+            recent,
+            vec![
+                PathBuf::from(r"f:\work\beta\"),
+                PathBuf::from(r"F:\Work\Alpha"),
+                PathBuf::from(r"F:\Work\Gamma"),
+            ]
+        );
+
+        // Adding a 4th item caps the list at max_items = 3.
+        record_recent_folder(&mut recent, PathBuf::from(r"F:\学习\中文项目"), 3);
+        assert_eq!(
+            recent,
+            vec![
+                PathBuf::from(r"F:\学习\中文项目"),
+                PathBuf::from(r"f:\work\beta\"),
+                PathBuf::from(r"F:\Work\Alpha"),
+            ]
+        );
     }
 }

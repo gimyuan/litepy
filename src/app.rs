@@ -8,15 +8,17 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::config::{self, PersistedConfig};
 use crate::dap::{
-    detect_workspace_python, split_run_args, DebugController, RunEvent, ScriptRunner,
+    detect_workspace_python, format_code_with_tool, split_run_args, DebugController, RunEvent,
+    ScriptRunner,
 };
-use crate::editor::{normalize_path, EditorState, SyntaxHighlighter};
+use crate::editor::{normalize_path, DocumentTab, EditorState, SyntaxHighlighter};
 use crate::git::{set_git_executable, GitTaskResult, GitWorker};
 use crate::intel::{CodeIntel, SyntaxChecker};
 use crate::terminal::{EmbeddedTerminal, TerminalEvent};
 use crate::types::{
     current_process_memory_mb, AppSettings, DebugEvent, DebugState, DefinitionLocation, Diagnostic,
-    DiagnosticSeverity, GitRepoSnapshot, GutterDiffKind, LineEnding, OpenFolderBehavior,
+    DiagnosticSeverity, GitBlameInfo, GitRepoSnapshot, GutterDiffKind, LineEnding,
+    OpenFolderBehavior,
 };
 use crate::ui::code_view::{self, CodeViewAction, CodeViewState, DiffView};
 use crate::ui::debug_panel::{
@@ -31,7 +33,7 @@ use crate::ui::settings_modal::{self, SettingsModalState};
 use crate::ui::sidebar::{self, SidebarAction, SidebarState, SidebarTab};
 use crate::ui::status_bar::{self, StatusBarAction, StatusBarInfo};
 use crate::ui::theme::{self, ThemeKind, ThemePalette};
-use crate::workspace::Workspace;
+use crate::workspace::{SearchOptions, SearchWorker, Workspace};
 
 #[derive(Debug, Clone)]
 enum FileOpDialog {
@@ -60,11 +62,20 @@ struct ConditionalBpEditor {
     just_opened: bool,
 }
 
+#[derive(Debug, Clone)]
+struct RenameSymbolDialog {
+    old_name: String,
+    input: String,
+    focus_next: bool,
+    just_opened: bool,
+}
+
 pub struct LitePyApp {
     settings: AppSettings,
     reopen_last_folder: bool,
     open_folder_behavior: OpenFolderBehavior,
     last_folder: Option<PathBuf>,
+    recent_folders: Vec<PathBuf>,
     pending_open_folder: Option<PathBuf>,
     pending_open_just_shown: bool,
     folder_menu_open: bool,
@@ -100,6 +111,11 @@ pub struct LitePyApp {
     diagnostics_by_file: HashMap<PathBuf, Vec<Diagnostic>>,
     pending_diag_check: Option<(PathBuf, Instant)>,
     gutter_diffs: HashMap<PathBuf, BTreeMap<usize, GutterDiffKind>>,
+    blame_cache: HashMap<(PathBuf, usize), Option<GitBlameInfo>>,
+    last_blame_cursor: Option<(PathBuf, usize)>,
+    pending_blame_check: Option<(PathBuf, usize, Instant)>,
+    search_worker: SearchWorker,
+    rename_symbol_dialog: Option<RenameSymbolDialog>,
     file_op_dialog: Option<FileOpDialog>,
     file_op_focus_next: bool,
     file_op_just_opened: bool,
@@ -150,6 +166,8 @@ impl LitePyApp {
             run_args: cfg.run_args,
             load_dotenv: cfg.load_dotenv,
             trim_trailing_whitespace: cfg.trim_trailing_whitespace,
+            show_indent_guides: cfg.show_indent_guides,
+            show_git_blame: cfg.show_git_blame,
         };
 
         set_git_executable(&settings.git_path);
@@ -160,6 +178,7 @@ impl LitePyApp {
         };
 
         let saved_last_folder = cfg.last_folder.clone();
+        let saved_recent_folders = cfg.recent_folders.clone();
         let saved_open_tabs = cfg.last_open_tabs.clone();
         let saved_active_tab = cfg.last_active_tab.clone();
         let reopen_last = cfg.reopen_last_folder;
@@ -182,6 +201,7 @@ impl LitePyApp {
             reopen_last_folder: reopen_last,
             open_folder_behavior: cfg.open_folder_behavior,
             last_folder: saved_last_folder.clone(),
+            recent_folders: saved_recent_folders,
             pending_open_folder: None,
             pending_open_just_shown: false,
             folder_menu_open: false,
@@ -216,6 +236,11 @@ impl LitePyApp {
             diagnostics_by_file: HashMap::new(),
             pending_diag_check: None,
             gutter_diffs: HashMap::new(),
+            blame_cache: HashMap::new(),
+            last_blame_cursor: None,
+            pending_blame_check: None,
+            search_worker: SearchWorker::new(),
+            rename_symbol_dialog: None,
             file_op_dialog: None,
             file_op_focus_next: false,
             file_op_just_opened: false,
@@ -316,8 +341,11 @@ impl LitePyApp {
             run_args: self.settings.run_args.clone(),
             load_dotenv: self.settings.load_dotenv,
             trim_trailing_whitespace: self.settings.trim_trailing_whitespace,
+            show_indent_guides: self.settings.show_indent_guides,
+            show_git_blame: self.settings.show_git_blame,
             last_open_tabs,
             last_active_tab,
+            recent_folders: self.recent_folders.clone(),
             word_wrap: self.word_wrap,
             window_width: self.window_width,
             window_height: self.window_height,
@@ -474,10 +502,14 @@ impl LitePyApp {
                 self.terminal.set_working_dir(&root);
                 self.debug_panel.terminal_cwd_display = root.display().to_string();
                 self.last_folder = Some(root.clone());
+                config::record_recent_folder(&mut self.recent_folders, root.clone(), 8);
                 self.save_persisted_config();
+                self.blame_cache.clear();
+                self.gutter_diffs.clear();
                 self.sidebar.expanded_dirs.clear();
                 self.sidebar.search_results.clear();
                 self.sidebar.has_searched = false;
+                self.sidebar.search_header_label = None;
                 self.sidebar.git.status_banner = None;
                 self.sidebar.git.editing_remote = false;
                 self.sidebar.git.busy_label = "刷新中…".to_string();
@@ -633,7 +665,10 @@ impl LitePyApp {
                     .active_doc()
                     .and_then(|d| d.path.clone().map(|p| (p, d.content.clone())))
                 {
+                    let norm = normalize_path(&p);
                     self.dismissed_external_mtimes.remove(&p);
+                    self.blame_cache.retain(|(bp, _), _| bp != &norm);
+                    self.last_blame_cursor = None;
                     self.intel.update_buffer(&p, &content);
                     self.trigger_syntax_check_now(&p, &content);
                     self.request_gutter_diff_for(&p);
@@ -801,6 +836,13 @@ impl LitePyApp {
     fn poll_background_events(&mut self) {
         self.intel.poll_background_index();
 
+        if let Some(results) = self.search_worker.poll_results() {
+            self.sidebar.search_results = results;
+            self.sidebar.has_searched = true;
+            self.sidebar.search_header_label = None;
+        }
+        self.sidebar.search_in_progress = self.search_worker.is_searching();
+
         if let Some((path, since)) = self.pending_diag_check.clone() {
             if since.elapsed() >= Duration::from_millis(450) {
                 self.pending_diag_check = None;
@@ -824,10 +866,23 @@ impl LitePyApp {
             }
         }
 
+        if let Some((path, line, since)) = self.pending_blame_check.clone() {
+            if since.elapsed() >= Duration::from_millis(250) {
+                self.pending_blame_check = None;
+                if self.settings.show_git_blame && self.git_snapshot.is_repo {
+                    if let Some(root) = self.git_repo_root() {
+                        self.git_worker.request_blame_line(root, path, line);
+                    }
+                }
+            }
+        }
+
         for res in self.git_worker.poll_results() {
             match res {
                 GitTaskResult::Snapshot(snap) => {
                     self.git_snapshot = snap;
+                    self.blame_cache.clear();
+                    self.last_blame_cursor = None;
                     self.request_gutter_diff_for_active();
                 }
                 GitTaskResult::GutterDiff { path, marks } => {
@@ -837,6 +892,13 @@ impl LitePyApp {
                     } else {
                         self.gutter_diffs.insert(norm, marks);
                     }
+                }
+                GitTaskResult::BlameLine { path, line, info } => {
+                    let norm = normalize_path(&path);
+                    if self.blame_cache.len() > 256 {
+                        self.blame_cache.clear();
+                    }
+                    self.blame_cache.insert((norm, line), info);
                 }
                 GitTaskResult::Diff {
                     path,
@@ -1057,12 +1119,19 @@ impl LitePyApp {
             f11,
             shift_f11,
             f12,
+            shift_f12,
+            f2,
             alt_left,
             alt_right,
             ctrl_backtick,
             ctrl_p,
             ctrl_shift_p,
             ctrl_shift_o,
+            ctrl_shift_f,
+            shift_alt_f,
+            alt_enter,
+            ctrl_tab,
+            ctrl_shift_tab,
             ctrl_g,
             ctrl_w,
             alt_z,
@@ -1074,13 +1143,20 @@ impl LitePyApp {
             let f10 = i.key_pressed(egui::Key::F10);
             let f11 = i.key_pressed(egui::Key::F11) && !i.modifiers.shift;
             let sf11 = i.key_pressed(egui::Key::F11) && i.modifiers.shift;
-            let f12 = i.key_pressed(egui::Key::F12);
+            let f12 = i.key_pressed(egui::Key::F12) && !i.modifiers.shift;
+            let sf12 = i.key_pressed(egui::Key::F12) && i.modifiers.shift;
+            let f2 = !i.modifiers.ctrl && !i.modifiers.alt && i.key_pressed(egui::Key::F2);
             let al = i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft);
             let ar = i.modifiers.alt && i.key_pressed(egui::Key::ArrowRight);
             let cb = i.modifiers.ctrl && i.key_pressed(egui::Key::Backtick);
             let cp = i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::P);
             let csp = i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::P);
             let cso = i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::O);
+            let csf = i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::F);
+            let saf = i.modifiers.alt && i.modifiers.shift && !i.modifiers.ctrl && i.key_pressed(egui::Key::F);
+            let a_ent = i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::Enter);
+            let ctab = i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::Tab);
+            let cstab = i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::Tab);
             let cg = i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::G);
             let cw = i.modifiers.ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::W);
             let az = i.modifiers.alt && !i.modifiers.ctrl && i.key_pressed(egui::Key::Z);
@@ -1101,7 +1177,8 @@ impl LitePyApp {
                 }
             }
             (
-                cf5, f5, sf5, f10, f11, sf11, f12, al, ar, cb, cp, csp, cso, cg, cw, az, zd,
+                cf5, f5, sf5, f10, f11, sf11, f12, sf12, f2, al, ar, cb, cp, csp, cso, csf, saf,
+                a_ent, ctab, cstab, cg, cw, az, zd,
             )
         });
 
@@ -1117,6 +1194,7 @@ impl LitePyApp {
         let any_modal_open = self.settings_modal.open
             || self.pending_open_folder.is_some()
             || self.file_op_dialog.is_some()
+            || self.rename_symbol_dialog.is_some()
             || self.pending_close.is_some()
             || self.cond_bp_editor.is_some();
 
@@ -1146,6 +1224,42 @@ impl LitePyApp {
                     self.command_palette.open = false;
                 }
             }
+        } else if ctrl_shift_f && !any_modal_open {
+            self.open_global_search_with_selection();
+        } else if shift_alt_f && !any_modal_open {
+            self.format_active_document();
+        } else if alt_enter && !any_modal_open {
+            self.run_selected_python_snippet();
+        } else if (ctrl_tab || ctrl_shift_tab) && !any_modal_open && self.editor.tabs.len() > 1 {
+            ctx.input_mut(|i| {
+                i.consume_key(
+                    if ctrl_shift_tab {
+                        egui::Modifiers::CTRL | egui::Modifiers::SHIFT
+                    } else {
+                        egui::Modifiers::CTRL
+                    },
+                    egui::Key::Tab,
+                );
+            });
+            let len = self.editor.tabs.len();
+            let cur = self.editor.active_tab.unwrap_or(0);
+            let next = if ctrl_shift_tab {
+                if cur == 0 { len - 1 } else { cur - 1 }
+            } else {
+                (cur + 1) % len
+            };
+            self.code_view.active_diff = None;
+            self.editor.active_tab = Some(next);
+            if let Some((p, content)) = self
+                .editor
+                .tabs
+                .get(next)
+                .and_then(|t| t.path.clone().map(|p| (p, t.content.clone())))
+            {
+                self.trigger_syntax_check_now(&p, &content);
+                self.request_gutter_diff_for(&p);
+            }
+            self.save_persisted_config();
         } else if ctrl_p && !any_modal_open {
             self.quick_open.open = !self.quick_open.open;
             if self.quick_open.open {
@@ -1213,6 +1327,10 @@ impl LitePyApp {
             self.debug.step_in();
         } else if shift_f11 && is_paused {
             self.debug.step_out();
+        } else if shift_f12 && !any_modal_open {
+            self.find_all_references_at_cursor();
+        } else if f2 && !any_modal_open {
+            self.open_rename_symbol_at_cursor();
         } else if f12 {
             self.goto_definition_at_cursor();
         } else if alt_left {
@@ -1979,11 +2097,13 @@ impl LitePyApp {
         }
 
         let pal = self.palette;
-        let menu_w = 198.0;
+        let menu_w = 248.0;
         let x = anchor.left().clamp(8.0, (ctx.screen_rect().right() - menu_w - 8.0).max(8.0));
         let y = anchor.bottom() + 6.0;
 
         let mut picked_behavior: Option<OpenFolderBehavior> = None;
+        let mut picked_recent: Option<PathBuf> = None;
+        let recent_preview: Vec<PathBuf> = self.recent_folders.iter().take(5).cloned().collect();
 
         let area_resp = egui::Area::new(Id::new("litepy_folder_pill_menu"))
             .order(Order::Foreground)
@@ -2035,12 +2155,82 @@ impl LitePyApp {
                                 picked_behavior = Some(beh);
                             }
                         }
+
+                        if !recent_preview.is_empty() {
+                            ui.add_space(3.0);
+                            let (div_r, _) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width(), 1.0),
+                                Sense::hover(),
+                            );
+                            ui.painter().rect_filled(div_r, Rounding::ZERO, pal.border);
+                            ui.add_space(3.0);
+                            ui.label(
+                                RichText::new("最近打开")
+                                    .size(10.5)
+                                    .strong()
+                                    .color(pal.text_muted),
+                            );
+                            for dir in &recent_preview {
+                                let name = dir
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .map(ToString::to_string)
+                                    .unwrap_or_else(|| dir.display().to_string());
+                                let (rr, r_resp) = ui.allocate_exact_size(
+                                    Vec2::new(ui.available_width(), 26.0),
+                                    Sense::click(),
+                                );
+                                if r_resp.hovered() {
+                                    ui.painter()
+                                        .rect_filled(rr, Rounding::same(8.0), pal.bg_hover);
+                                }
+                                let ir = Rect::from_center_size(
+                                    Pos2::new(rr.left() + 13.0, rr.center().y),
+                                    Vec2::splat(12.0),
+                                );
+                                icons::paint_icon(ui.painter(), ir, Icon::FolderOpen, pal.folder);
+                                let fg = if r_resp.hovered() {
+                                    pal.accent
+                                } else {
+                                    pal.text_primary
+                                };
+                                let g = ui.fonts(|f| {
+                                    f.layout_no_wrap(name, FontId::proportional(11.5), fg)
+                                });
+                                let clip = Rect::from_min_max(
+                                    Pos2::new(rr.left() + 24.0, rr.top()),
+                                    Pos2::new(rr.right() - 6.0, rr.bottom()),
+                                );
+                                theme::paint_galley_left_centered(
+                                    &ui.painter().with_clip_rect(clip),
+                                    rr.left() + 24.0,
+                                    rr.center().y,
+                                    g,
+                                    fg,
+                                );
+                                if r_resp
+                                    .on_hover_text(dir.display().to_string())
+                                    .clicked()
+                                {
+                                    picked_recent = Some(dir.clone());
+                                }
+                            }
+                        }
                     });
             });
 
         if let Some(beh) = picked_behavior {
             self.folder_menu_open = false;
             self.pick_and_open_folder(Some(beh));
+            return;
+        }
+        if let Some(dir) = picked_recent {
+            self.folder_menu_open = false;
+            if dir.is_dir() {
+                self.open_folder_with_behavior(dir, None);
+            } else {
+                self.set_toast(format!("文件夹不存在: {}", dir.display()));
+            }
             return;
         }
 
@@ -2438,10 +2628,57 @@ impl LitePyApp {
             SidebarAction::RunSearch {
                 query,
                 case_sensitive,
+                whole_word,
+                include_exts,
             } => {
                 if let Some(ws) = &self.workspace {
-                    self.sidebar.search_results = ws.search_text(&query, case_sensitive, 300);
-                    self.sidebar.has_searched = true;
+                    let ignored: Vec<String> = ws.ignored_dirs.iter().cloned().collect();
+                    let opts = SearchOptions {
+                        query,
+                        case_sensitive,
+                        whole_word,
+                        include_exts,
+                        max_results: 400,
+                    };
+                    self.search_worker
+                        .request_search(ws.root().to_path_buf(), ignored, opts);
+                    self.sidebar.search_in_progress = true;
+                }
+            }
+            SidebarAction::ReplaceInWorkspace {
+                query,
+                replacement,
+                case_sensitive,
+                whole_word,
+                include_exts,
+            } => {
+                if let Some(ws) = &self.workspace {
+                    let root = ws.root().to_path_buf();
+                    let ignored: Vec<String> = ws.ignored_dirs.iter().cloned().collect();
+                    let opts = SearchOptions {
+                        query,
+                        case_sensitive,
+                        whole_word,
+                        include_exts,
+                        max_results: 1000,
+                    };
+                    match Workspace::replace_in_workspace(&root, &opts, &replacement) {
+                        Ok((files_changed, total_reps)) => {
+                            if files_changed > 0 {
+                                self.reload_open_tabs_from_disk();
+                                if let Some(groot) = self.git_repo_root() {
+                                    self.git_worker.request_snapshot(groot);
+                                }
+                            }
+                            self.set_toast(format!(
+                                "已在 {} 个文件中替换 {} 处",
+                                files_changed, total_reps
+                            ));
+                            self.search_worker.request_search(root, ignored, opts);
+                            self.sidebar.search_in_progress = true;
+                        }
+                        Err(err) => self.set_toast(err),
+                    }
                 }
             }
             SidebarAction::Git(git_action) => self.handle_git_action(git_action),
@@ -2770,6 +3007,13 @@ impl LitePyApp {
             }
             CodeViewAction::OpenFolder => {
                 self.pick_and_open_folder(None);
+            }
+            CodeViewAction::OpenRecentFolder(dir) => {
+                if dir.is_dir() {
+                    self.open_folder_with_behavior(dir, None);
+                } else {
+                    self.set_toast(format!("文件夹不存在: {}", dir.display()));
+                }
             }
             CodeViewAction::NewFile => {
                 self.code_view.active_diff = None;
@@ -3896,9 +4140,390 @@ impl LitePyApp {
                 });
         }
     }
+    fn open_global_search_with_selection(&mut self) {
+        self.sidebar.visible = true;
+        self.sidebar.active_tab = SidebarTab::Search;
+        self.sidebar.focus_search_next_frame = true;
+        self.sidebar.search_replace_confirm = false;
+
+        let prefill = if !self.code_view.last_selected_text.trim().is_empty()
+            && !self.code_view.last_selected_text.contains('\n')
+        {
+            Some(self.code_view.last_selected_text.trim().to_string())
+        } else {
+            self.editor.active_doc().and_then(|d| {
+                let idx = d.char_index_for_line(d.cursor_line) + d.cursor_col.saturating_sub(1);
+                DocumentTab::word_range_at(&d.content, idx).map(|(_, _, w)| w)
+            })
+        };
+
+        if let Some(q) = prefill {
+            if !q.is_empty() {
+                self.sidebar.search_query = q.clone();
+                if let Some(ws) = &self.workspace {
+                    let ignored: Vec<String> = ws.ignored_dirs.iter().cloned().collect();
+                    let opts = SearchOptions {
+                        query: q,
+                        case_sensitive: self.sidebar.search_case_sensitive,
+                        whole_word: self.sidebar.search_whole_word,
+                        include_exts: self.sidebar.search_include_exts.clone(),
+                        max_results: 400,
+                    };
+                    self.search_worker
+                        .request_search(ws.root().to_path_buf(), ignored, opts);
+                    self.sidebar.search_in_progress = true;
+                }
+            }
+        }
+    }
+
+    fn find_all_references_at_cursor(&mut self) {
+        let Some((file, content, line, col)) = self.editor.active_doc().map(|d| {
+            (
+                d.path.clone(),
+                d.content.clone(),
+                d.cursor_line.max(1),
+                d.cursor_col.saturating_sub(1),
+            )
+        }) else {
+            return;
+        };
+        if let Some((sym_name, matches)) =
+            self.intel
+                .find_references(file.as_deref(), &content, line, col, 400)
+        {
+            let count = matches.len();
+            self.sidebar.visible = true;
+            self.sidebar.active_tab = SidebarTab::Search;
+            self.sidebar.search_query = sym_name.clone();
+            self.sidebar.search_results = matches;
+            self.sidebar.has_searched = true;
+            self.sidebar.search_in_progress = false;
+            self.sidebar.search_header_label = Some(format!("引用: {}", sym_name));
+            self.set_toast(format!("找到 {} 处引用: {}", count, sym_name));
+        } else {
+            self.set_toast("未找到光标处符号的引用");
+        }
+    }
+
+    fn open_rename_symbol_at_cursor(&mut self) {
+        let Some(token) = self.editor.active_doc().and_then(|d| {
+            CodeIntel::token_at(
+                &d.content,
+                d.cursor_line.max(1),
+                d.cursor_col.saturating_sub(1),
+            )
+        }) else {
+            self.set_toast("请将光标放在标识符上再按 F2 重命名");
+            return;
+        };
+        self.rename_symbol_dialog = Some(RenameSymbolDialog {
+            old_name: token.name.clone(),
+            input: token.name,
+            focus_next: true,
+            just_opened: true,
+        });
+    }
+
+    fn format_active_document(&mut self) {
+        let Some((file, content)) = self
+            .editor
+            .active_doc()
+            .map(|d| (d.path.clone(), d.content.clone()))
+        else {
+            return;
+        };
+        match format_code_with_tool(
+            &self.settings.python_path,
+            file.as_deref(),
+            &content,
+            self.settings.tab_size,
+        ) {
+            Ok(res) => {
+                if res.formatted == content {
+                    self.set_toast("代码格式已规范");
+                } else if let Some(doc) = self.editor.active_doc_mut() {
+                    let prev = std::mem::replace(&mut doc.content, res.formatted);
+                    doc.push_undo(prev);
+                    if let Some(p) = doc.path.clone() {
+                        let new_content = doc.content.clone();
+                        self.intel.update_buffer(&p, &new_content);
+                        self.schedule_syntax_check(&p);
+                    }
+                    self.set_toast(format!("已使用 {} 格式化代码", res.tool_name));
+                }
+            }
+            Err(err) => self.set_toast(format!("格式化失败: {}", err)),
+        }
+    }
+
+    fn run_selected_python_snippet(&mut self) {
+        let snippet = self.code_view.last_selected_text.clone();
+        if snippet.trim().is_empty() {
+            self.set_toast("请先选中一段 Python 代码后再按 Alt+Enter 运行");
+            return;
+        }
+        let is_py = self
+            .editor
+            .active_doc()
+            .is_some_and(|d| d.path.is_none() || d.extension().eq_ignore_ascii_case("py"));
+        if !is_py {
+            self.set_toast("当前标签不是 Python 文件");
+            return;
+        }
+        let cwd = self
+            .workspace
+            .as_ref()
+            .map(|w| w.root().to_path_buf())
+            .or_else(|| {
+                self.editor
+                    .active_doc()
+                    .and_then(|d| d.path.as_ref())
+                    .and_then(|p| p.parent())
+                    .map(PathBuf::from)
+            })
+            .unwrap_or_else(|| PathBuf::from("."));
+
+        self.stop_active_execution();
+        self.had_recent_error = false;
+        self.debug_panel.visible = true;
+        self.debug_panel.active_tab = DebugPanelTab::Console;
+        let line_cnt = snippet.lines().count().max(1);
+        self.debug_panel.push_console(
+            "system",
+            format!("[RUN] 运行选中代码片段 ({} 行)", line_cnt),
+        );
+        if let Err(err) = self.runner.start_python_snippet(
+            &self.settings.python_path,
+            &snippet,
+            &cwd,
+            self.settings.load_dotenv,
+        ) {
+            self.had_recent_error = true;
+            self.debug_panel.push_console("error", err.clone());
+            self.set_toast(err);
+        }
+    }
+
+    fn show_rename_symbol_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut dlg) = self.rename_symbol_dialog.clone() else {
+            return;
+        };
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.rename_symbol_dialog = None;
+            return;
+        }
+
+        let pal = self.palette;
+        let screen = ctx.screen_rect();
+        let mut backdrop_pos: Option<Pos2> = None;
+
+        egui::Area::new(Id::new("litepy_rename_sym_backdrop"))
+            .order(Order::Middle)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(
+                    r,
+                    Rounding::ZERO,
+                    Color32::from_rgba_unmultiplied(0, 0, 0, if pal.is_dark { 96 } else { 64 }),
+                );
+                if resp.clicked() {
+                    backdrop_pos = resp.interact_pointer_pos();
+                }
+            });
+
+        let mut confirm = false;
+        let mut cancel = false;
+        let modal_w = 380.0_f32.min(screen.width() - 32.0);
+
+        let area_resp = egui::Area::new(Id::new("litepy_rename_sym_modal"))
+            .order(Order::Foreground)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                let card = egui::Frame::none()
+                    .fill(pal.bg_panel)
+                    .stroke(Stroke::new(1.5_f32, pal.border_strong))
+                    .rounding(Rounding::same(16.0))
+                    .shadow(egui::Shadow {
+                        offset: egui::vec2(0.0, 12.0),
+                        blur: 28.0,
+                        spread: 0.0,
+                        color: Color32::from_black_alpha(if pal.is_dark { 140 } else { 44 }),
+                    })
+                    .inner_margin(Margin::same(18.0))
+                    .show(ui, |ui| {
+                        ui.set_width(modal_w - 36.0);
+                        ui.spacing_mut().item_spacing.y = 10.0;
+
+                        ui.label(
+                            RichText::new("重命名符号 (当前文件)")
+                                .size(14.5)
+                                .strong()
+                                .color(pal.text_primary),
+                        );
+                        ui.label(
+                            RichText::new(format!("原标识符: {}", dlg.old_name))
+                                .monospace()
+                                .size(11.5)
+                                .color(pal.text_muted),
+                        );
+
+                        let resp = egui::Frame::none()
+                            .fill(pal.bg_editor)
+                            .stroke(Stroke::new(1.3_f32, pal.accent.gamma_multiply(0.6)))
+                            .rounding(Rounding::same(10.0))
+                            .inner_margin(Margin::symmetric(10.0, 6.0))
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut dlg.input)
+                                        .frame(false)
+                                        .font(egui::TextStyle::Monospace)
+                                        .desired_width(f32::INFINITY),
+                                )
+                            })
+                            .inner;
+                        if dlg.focus_next {
+                            resp.request_focus();
+                            dlg.focus_next = false;
+                        }
+                        let can_ok =
+                            !dlg.input.trim().is_empty() && dlg.input.trim() != dlg.old_name;
+                        if can_ok
+                            && resp.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                        {
+                            confirm = true;
+                        }
+
+                        ui.horizontal(|ui| {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    let (cr, c_resp) = ui.allocate_exact_size(
+                                        Vec2::new(68.0, 30.0),
+                                        Sense::click(),
+                                    );
+                                    ui.painter().rect_filled(
+                                        cr,
+                                        Rounding::same(9.0),
+                                        if c_resp.hovered() {
+                                            pal.bg_hover
+                                        } else {
+                                            pal.bg_surface
+                                        },
+                                    );
+                                    ui.painter().rect_stroke(
+                                        cr,
+                                        Rounding::same(9.0),
+                                        Stroke::new(1.0_f32, pal.border_strong),
+                                    );
+                                    let cg = ui.fonts(|f| {
+                                        f.layout_no_wrap(
+                                            "取消".to_string(),
+                                            FontId::proportional(12.0),
+                                            pal.text_secondary,
+                                        )
+                                    });
+                                    theme::paint_galley_centered(
+                                        ui.painter(),
+                                        cr.center(),
+                                        cg,
+                                        pal.text_secondary,
+                                    );
+                                    if c_resp.clicked() {
+                                        cancel = true;
+                                    }
+
+                                    let (or, o_resp) = ui.allocate_exact_size(
+                                        Vec2::new(82.0, 30.0),
+                                        if can_ok { Sense::click() } else { Sense::hover() },
+                                    );
+                                    let (obg, ofg) = if can_ok {
+                                        (
+                                            if o_resp.hovered() {
+                                                pal.accent.gamma_multiply(0.92)
+                                            } else {
+                                                pal.accent
+                                            },
+                                            Color32::WHITE,
+                                        )
+                                    } else {
+                                        (pal.bg_hover, pal.text_muted)
+                                    };
+                                    ui.painter().rect_filled(or, Rounding::same(9.0), obg);
+                                    let og = ui.fonts(|f| {
+                                        f.layout_no_wrap(
+                                            "重命名".to_string(),
+                                            FontId::proportional(12.0),
+                                            ofg,
+                                        )
+                                    });
+                                    theme::paint_galley_centered(ui.painter(), or.center(), og, ofg);
+                                    if can_ok && o_resp.clicked() {
+                                        confirm = true;
+                                    }
+                                },
+                            );
+                        });
+                    });
+
+                let cr = card.response.rect;
+                let ribbon = Rect::from_min_size(
+                    Pos2::new(cr.left() + 22.0, cr.top() + 3.0),
+                    Vec2::new((cr.width() - 44.0).max(20.0), 3.0),
+                );
+                theme::paint_accent_ribbon_rounded(ui.painter(), ribbon, &pal);
+            });
+
+        if cancel {
+            self.rename_symbol_dialog = None;
+            return;
+        }
+        if confirm {
+            self.rename_symbol_dialog = None;
+            let new_name = dlg.input.trim().to_string();
+            if let Some(doc) = self.editor.active_doc_mut() {
+                let ext = doc.extension().to_string();
+                match CodeIntel::rename_in_buffer(&doc.content, &ext, &dlg.old_name, &new_name) {
+                    Ok((updated, count)) => {
+                        let prev = std::mem::replace(&mut doc.content, updated);
+                        doc.push_undo(prev);
+                        if let Some(p) = doc.path.clone() {
+                            let c = doc.content.clone();
+                            self.intel.update_buffer(&p, &c);
+                            self.schedule_syntax_check(&p);
+                        }
+                        self.set_toast(format!(
+                            "已重命名 {} 处 {} -> {}",
+                            count, dlg.old_name, new_name
+                        ));
+                    }
+                    Err(err) => self.set_toast(err),
+                }
+            }
+            return;
+        }
+
+        if dlg.just_opened {
+            dlg.just_opened = false;
+            self.rename_symbol_dialog = Some(dlg);
+        } else if let Some(pos) = backdrop_pos {
+            if !area_resp.response.rect.contains(pos) {
+                self.rename_symbol_dialog = None;
+            } else {
+                self.rename_symbol_dialog = Some(dlg);
+            }
+        } else {
+            self.rename_symbol_dialog = Some(dlg);
+        }
+    }
+
     fn execute_palette_command(&mut self, ctx: &egui::Context, cmd: PaletteCommand) {
         match cmd {
             PaletteCommand::RunScript => self.run_active_python_file(),
+            PaletteCommand::RunSelectedSnippet => self.run_selected_python_snippet(),
             PaletteCommand::StartDebug => {
                 if matches!(self.debug.state(), DebugState::Paused { .. }) {
                     self.debug.continue_exec();
@@ -3913,6 +4538,7 @@ impl LitePyApp {
                 self.quick_open.selected_idx = 0;
                 self.quick_open.focus_input_next_frame = true;
             }
+            PaletteCommand::GlobalSearch => self.open_global_search_with_selection(),
             PaletteCommand::SymbolOutline => {
                 if self.editor.active_doc().is_some() {
                     self.symbol_outline.open = true;
@@ -3922,6 +4548,8 @@ impl LitePyApp {
                     self.symbol_outline.focus_input_next_frame = true;
                 }
             }
+            PaletteCommand::FindReferences => self.find_all_references_at_cursor(),
+            PaletteCommand::RenameSymbol => self.open_rename_symbol_at_cursor(),
             PaletteCommand::GoToLine => {
                 if self.editor.active_doc().is_some() {
                     self.goto_line.open = true;
@@ -3938,6 +4566,7 @@ impl LitePyApp {
                     self.code_view.focus_find_next_frame = true;
                 }
             }
+            PaletteCommand::FormatCode => self.format_active_document(),
             PaletteCommand::ToggleWordWrap => {
                 self.word_wrap = !self.word_wrap;
                 self.save_persisted_config();
@@ -3945,6 +4574,25 @@ impl LitePyApp {
                     "已开启自动换行 (Alt+Z)"
                 } else {
                     "已关闭自动换行 (Alt+Z)"
+                });
+            }
+            PaletteCommand::ToggleIndentGuides => {
+                self.settings.show_indent_guides = !self.settings.show_indent_guides;
+                self.save_persisted_config();
+                self.set_toast(if self.settings.show_indent_guides {
+                    "已开启缩进参考线"
+                } else {
+                    "已关闭缩进参考线"
+                });
+            }
+            PaletteCommand::ToggleGitBlame => {
+                self.settings.show_git_blame = !self.settings.show_git_blame;
+                self.last_blame_cursor = None;
+                self.save_persisted_config();
+                self.set_toast(if self.settings.show_git_blame {
+                    "已开启行内 Git Blame"
+                } else {
+                    "已关闭行内 Git Blame"
                 });
             }
             PaletteCommand::TrimTrailingWhitespace => {
@@ -4245,6 +4893,7 @@ impl eframe::App for LitePyApp {
             || self.command_palette.open
             || self.symbol_outline.open
             || self.file_op_dialog.is_some()
+            || self.rename_symbol_dialog.is_some()
             || self.pending_close.is_some()
             || self.cond_bp_editor.is_some();
         let active_norm_path = self
@@ -4252,6 +4901,30 @@ impl eframe::App for LitePyApp {
             .active_doc()
             .and_then(|d| d.path.as_deref())
             .map(normalize_path);
+        let active_line = self
+            .editor
+            .active_doc()
+            .map(|d| d.cursor_line.max(1))
+            .unwrap_or(1);
+        if self.settings.show_git_blame && self.git_snapshot.is_repo {
+            if let Some(p) = &active_norm_path {
+                let key = (p.clone(), active_line);
+                if self.last_blame_cursor.as_ref() != Some(&key) {
+                    self.last_blame_cursor = Some(key.clone());
+                    if !self.blame_cache.contains_key(&key) {
+                        self.pending_blame_check = Some((p.clone(), active_line, Instant::now()));
+                    }
+                }
+            }
+        }
+        let active_blame: Option<GitBlameInfo> = if self.settings.show_git_blame {
+            active_norm_path
+                .as_ref()
+                .and_then(|p| self.blame_cache.get(&(p.clone(), active_line)))
+                .and_then(|opt| opt.clone())
+        } else {
+            None
+        };
         let active_diags: Vec<Diagnostic> = active_norm_path
             .as_ref()
             .and_then(|p| self.diagnostics_by_file.get(p))
@@ -4272,12 +4945,15 @@ impl eframe::App for LitePyApp {
                     &self.highlighter,
                     &mut self.intel,
                     workspace_root.as_deref(),
+                    &self.recent_folders,
                     &active_diags,
                     &active_gutter_diff,
+                    active_blame.as_ref(),
                     &dbg_state,
                     self.settings.font_size,
                     self.settings.tab_size,
                     self.word_wrap,
+                    self.settings.show_indent_guides,
                     modals_blocking_hover,
                     &mut self.code_view,
                     &pal,
@@ -4293,6 +4969,7 @@ impl eframe::App for LitePyApp {
         self.show_open_folder_choice_modal(ctx);
         self.show_conditional_bp_popover(ctx);
         self.show_file_op_dialog(ctx);
+        self.show_rename_symbol_modal(ctx);
         self.show_unsaved_guard_modal(ctx);
         if let Some(cmd) =
             quick_open::show_command_palette(ctx, &mut self.command_palette, &pal)
@@ -4352,8 +5029,10 @@ impl eframe::App for LitePyApp {
         } else if self.is_debug_active()
             || self.git_worker.is_busy()
             || self.intel.is_indexing()
+            || self.search_worker.is_searching()
             || self.syntax_checker.is_checking()
             || self.pending_diag_check.is_some()
+            || self.pending_blame_check.is_some()
         {
             ctx.request_repaint_after(Duration::from_millis(100));
         } else if self.terminal.is_running() {

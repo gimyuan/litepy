@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use crate::editor::{normalize_path, DocumentTab, EditorState, SyntaxHighlighter};
 use crate::intel::CodeIntel;
 use crate::types::{
-    CompletionItem, DebugState, DefinitionLocation, Diagnostic, DiagnosticSeverity, GutterDiffKind,
-    HoverInfo, SymbolKind,
+    CompletionItem, DebugState, DefinitionLocation, Diagnostic, DiagnosticSeverity, GitBlameInfo,
+    GutterDiffKind, HoverInfo, SymbolKind,
 };
 use crate::ui::icons::{self, Icon, MascotMood};
 use crate::ui::theme::{self, ThemePalette};
@@ -73,6 +73,7 @@ pub struct CodeViewState {
     pub pending_scroll_to_line: Option<usize>,
     pub pending_cursor_char_idx: Option<usize>,
     pub pending_focus_editor: bool,
+    pub last_selected_text: String,
     pub tab_context_menu: Option<(usize, Pos2)>,
     hover_cache: Option<HoverCache>,
     last_hover_card_rect: Option<Rect>,
@@ -100,6 +101,7 @@ pub enum CodeViewAction {
     ShowToast(String),
     SaveActive,
     OpenFolder,
+    OpenRecentFolder(PathBuf),
     NewFile,
 }
 
@@ -110,12 +112,15 @@ pub fn show(
     highlighter: &SyntaxHighlighter,
     intel: &mut CodeIntel,
     workspace_root: Option<&Path>,
+    recent_folders: &[PathBuf],
     diagnostics: &[Diagnostic],
     gutter_diff: &BTreeMap<usize, GutterDiffKind>,
+    blame_info: Option<&GitBlameInfo>,
     debug_state: &DebugState,
     font_size: f32,
     tab_size: usize,
     word_wrap: bool,
+    show_indent_guides: bool,
     modals_blocking_hover: bool,
     state: &mut CodeViewState,
     pal: &ThemePalette,
@@ -184,16 +189,25 @@ pub fn show(
     }
 
     let Some(active_idx) = editor.active_tab else {
-        show_welcome(ui, pal, &mut actions);
+        state.last_selected_text.clear();
+        show_welcome(ui, recent_folders, pal, &mut actions);
         return actions;
     };
     if active_idx >= editor.tabs.len() {
-        show_welcome(ui, pal, &mut actions);
+        state.last_selected_text.clear();
+        show_welcome(ui, recent_folders, pal, &mut actions);
         return actions;
     }
 
-    // Slim 24px Breadcrumb Bar (relative path segments + clickable enclosing symbol)
-    if show_breadcrumb_bar(ui, &editor.tabs[active_idx], workspace_root, intel, pal) {
+    // Slim 24px Breadcrumb Bar (relative path segments + clickable enclosing symbol + inline Git Blame)
+    if show_breadcrumb_bar(
+        ui,
+        &editor.tabs[active_idx],
+        workspace_root,
+        intel,
+        blame_info,
+        pal,
+    ) {
         actions.push(CodeViewAction::OpenSymbolOutline);
     }
 
@@ -254,6 +268,7 @@ pub fn show(
         ctrl_z,
         ctrl_y,
         ctrl_s,
+        ctrl_d,
         ctrl_slash,
         ctrl_space,
         shift_tab,
@@ -267,9 +282,10 @@ pub fn show(
             let y = (i.modifiers.ctrl && i.key_pressed(egui::Key::Y))
                 || (i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::Z));
             let s = i.modifiers.ctrl && i.key_pressed(egui::Key::S);
+            let d = i.modifiers.ctrl && !i.modifiers.shift && !i.modifiers.alt && i.key_pressed(egui::Key::D);
             let slash = i.modifiers.ctrl && i.key_pressed(egui::Key::Slash);
             let space = i.modifiers.ctrl && i.key_pressed(egui::Key::Space);
-            let stab = i.modifiers.shift && i.key_pressed(egui::Key::Tab);
+            let stab = i.modifiers.shift && !i.modifiers.ctrl && i.key_pressed(egui::Key::Tab);
             let a_up = i.modifiers.alt
                 && !i.modifiers.shift
                 && !i.modifiers.ctrl
@@ -284,11 +300,11 @@ pub fn show(
                 && i.key_pressed(egui::Key::ArrowDown);
             let csk =
                 i.modifiers.ctrl && i.modifiers.shift && !i.modifiers.alt && i.key_pressed(egui::Key::K);
-            (z, y, s, slash, space, stab, a_up, a_dn, sa_dn, csk)
+            (z, y, s, d, slash, space, stab, a_up, a_dn, sa_dn, csk)
         })
     } else {
         (
-            false, false, false, false, false, false, false, false, false, false,
+            false, false, false, false, false, false, false, false, false, false, false,
         )
     };
 
@@ -404,7 +420,40 @@ pub fn show(
                 (doc.cursor_line, doc.cursor_line, false, idx, idx)
             };
 
-        if ctrl_slash {
+        if ctrl_d {
+            ui.input_mut(|i| {
+                i.consume_key(egui::Modifiers::CTRL, egui::Key::D);
+            });
+            if let Some((w_start, w_end, word)) = DocumentTab::word_range_at(&doc.content, sel_lo)
+            {
+                if sel_lo == w_start && sel_hi == w_end {
+                    // Word already selected -> open Find bar with word & advance to next match
+                    state.find_open = true;
+                    state.find_query = word.clone();
+                    state.find_case_sensitive = true;
+                    let matches = doc.find_matches(&word, true);
+                    if !matches.is_empty() {
+                        let (cur_l, cur_c0) = char_index_to_line_col(&doc.content, w_end);
+                        let next_idx = matches
+                            .iter()
+                            .position(|&(ml, mc1)| {
+                                ml > cur_l || (ml == cur_l && mc1.saturating_sub(1) >= cur_c0)
+                            })
+                            .unwrap_or(0);
+                        state.find_match_idx = next_idx;
+                        let (nl, nc1) = matches[next_idx];
+                        let ls = doc.char_index_for_line(nl);
+                        let ns = ls + nc1.saturating_sub(1);
+                        let ne = ns + word.chars().count();
+                        set_editor_selection(ui.ctx(), editor_id, ns, ne);
+                        state.pending_scroll_to_line = Some(nl);
+                        doc.cursor_line = nl;
+                    }
+                } else {
+                    set_editor_selection(ui.ctx(), editor_id, w_start, w_end);
+                }
+            }
+        } else if ctrl_slash {
             ui.input_mut(|i| {
                 i.consume_key(egui::Modifiers::CTRL, egui::Key::Slash);
             });
@@ -1120,9 +1169,119 @@ pub fn show(
                                     }
                                 }
 
+                                // Crisp 1px vertical Indent Guides for visible indented lines
+                                if show_indent_guides && tab_size >= 2 {
+                                    let char_w = ui.fonts(|f| f.glyph_width(&font_id, ' '));
+                                    let step_px = (tab_size as f32) * char_w;
+                                    let text_left = output.galley_pos.x;
+                                    let text_top = output.galley_pos.y;
+                                    let clip_v = ui.clip_rect();
+                                    let active_indent_spaces = doc
+                                        .content
+                                        .split('\n')
+                                        .nth(doc.cursor_line.saturating_sub(1))
+                                        .map(|l| count_leading_spaces(l, tab_size))
+                                        .unwrap_or(0);
+                                    let active_level = active_indent_spaces / tab_size;
+
+                                    for (idx0, raw_line) in doc.content.split('\n').enumerate() {
+                                        let y0 = text_top + line_y_offset(idx0);
+                                        let lh = line_height_for(idx0);
+                                        if y0 + lh < clip_v.top() {
+                                            continue;
+                                        }
+                                        if y0 > clip_v.bottom() {
+                                            break;
+                                        }
+                                        let spaces = count_leading_spaces(raw_line, tab_size);
+                                        let levels = spaces / tab_size;
+                                        for lvl in 1..=levels {
+                                            let gx = (text_left + (lvl as f32) * step_px).round() + 0.5;
+                                            let is_active_lvl =
+                                                idx0 + 1 == doc.cursor_line && lvl == active_level;
+                                            let col = if is_active_lvl {
+                                                pal.accent.gamma_multiply(0.45)
+                                            } else {
+                                                pal.border.gamma_multiply(0.85)
+                                            };
+                                            ui.painter().line_segment(
+                                                [Pos2::new(gx, y0), Pos2::new(gx, y0 + lh)],
+                                                Stroke::new(1.0_f32, col),
+                                            );
+                                        }
+                                    }
+                                }
+
                                 if let Some(cr) = output.cursor_range {
                                     let c_idx = cr.primary.ccursor.index;
+                                    let sel_lo = cr.primary.ccursor.index.min(cr.secondary.ccursor.index);
+                                    let sel_hi = cr.primary.ccursor.index.max(cr.secondary.ccursor.index);
+                                    if sel_hi > sel_lo {
+                                        let b0 = char_to_byte_index(&doc.content, sel_lo);
+                                        let b1 = char_to_byte_index(&doc.content, sel_hi);
+                                        state.last_selected_text = doc.content[b0..b1].to_string();
+                                    } else {
+                                        state.last_selected_text.clear();
+                                    }
                                     doc.update_cursor_from_char_index(c_idx);
+
+                                    // Same-identifier occurrence highlighting
+                                    if let Some((ws, we, word)) =
+                                        DocumentTab::word_range_at(&doc.content, c_idx)
+                                    {
+                                        let sel_matches_word =
+                                            sel_lo == sel_hi || (sel_lo == ws && sel_hi == we);
+                                        if sel_matches_word && word.chars().count() >= 2 {
+                                            let occs = DocumentTab::find_word_occurrences(
+                                                &doc.content,
+                                                &word,
+                                                160,
+                                            );
+                                            if occs.len() > 1 {
+                                                let occ_fill = pal.secondary.gamma_multiply(
+                                                    if pal.is_dark { 0.22 } else { 0.16 },
+                                                );
+                                                let occ_stroke = Stroke::new(
+                                                    1.0_f32,
+                                                    pal.secondary.gamma_multiply(0.38),
+                                                );
+                                                for (os, oe) in occs {
+                                                    if os == ws && oe == we {
+                                                        continue;
+                                                    }
+                                                    let r0 = output.galley.pos_from_ccursor(
+                                                        egui::text::CCursor::new(os),
+                                                    );
+                                                    let r1 = output.galley.pos_from_ccursor(
+                                                        egui::text::CCursor::new(oe),
+                                                    );
+                                                    if (r1.min.y - r0.min.y).abs() < 2.0
+                                                        && r1.min.x > r0.min.x
+                                                    {
+                                                        let rect = Rect::from_min_max(
+                                                            output.galley_pos + r0.min.to_vec2(),
+                                                            Pos2::new(
+                                                                output.galley_pos.x + r1.min.x,
+                                                                output.galley_pos.y
+                                                                    + r0.max.y.max(r0.min.y + row_height),
+                                                            ),
+                                                        );
+                                                        ui.painter().rect_filled(
+                                                            rect,
+                                                            Rounding::same(3.0),
+                                                            occ_fill,
+                                                        );
+                                                        ui.painter().rect_stroke(
+                                                            rect,
+                                                            Rounding::same(3.0),
+                                                            occ_stroke,
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
                                     if let Some((b1, b2)) =
                                         DocumentTab::find_matching_bracket(&doc.content, c_idx)
                                     {
@@ -1453,6 +1612,18 @@ pub fn show(
     }
 
     actions
+}
+
+fn count_leading_spaces(line: &str, tab_size: usize) -> usize {
+    let mut n = 0usize;
+    for ch in line.chars() {
+        match ch {
+            ' ' => n += 1,
+            '\t' => n += tab_size.max(1),
+            _ => break,
+        }
+    }
+    n
 }
 
 fn char_to_byte_index(s: &str, char_idx: usize) -> usize {
@@ -2313,6 +2484,7 @@ fn show_breadcrumb_bar(
     doc: &DocumentTab,
     workspace_root: Option<&Path>,
     intel: &CodeIntel,
+    blame_info: Option<&GitBlameInfo>,
     pal: &ThemePalette,
 ) -> bool {
     let mut open_outline = false;
@@ -2358,7 +2530,66 @@ fn show_breadcrumb_bar(
                 Stroke::new(1.0_f32, pal.border.gamma_multiply(0.65)),
             );
 
-            let painter = ui.painter().with_clip_rect(bar_r);
+            // Reserve right side for inline Git Blame chip (never overlaps code lines!)
+            let mut left_max_x = bar_r.right();
+            if let Some(blame) = blame_info {
+                let summary_short: String = blame.summary.chars().take(36).collect();
+                let summary_disp = if blame.summary.chars().count() > 36 {
+                    format!("{}…", summary_short)
+                } else {
+                    summary_short
+                };
+                let blame_text = if blame.is_uncommitted {
+                    format!("{} · {}", blame.author, blame.relative_time)
+                } else {
+                    format!(
+                        "{} · {} · {}",
+                        blame.author, blame.relative_time, summary_disp
+                    )
+                };
+                let blame_fg = pal.text_muted;
+                let blame_g = ui.fonts(|f| {
+                    f.layout_no_wrap(blame_text, FontId::proportional(10.5), blame_fg)
+                });
+                let max_blame_w = (bar_r.width() * 0.44).max(120.0);
+                let bw = (blame_g.size().x + 16.0).min(max_blame_w);
+                let blame_r = Rect::from_center_size(
+                    Pos2::new(bar_r.right() - bw * 0.5, bar_r.center().y),
+                    Vec2::new(bw, 18.0),
+                );
+                let blame_resp =
+                    ui.interact(blame_r, ui.id().with("breadcrumb_git_blame"), Sense::hover());
+                ui.painter().rect_filled(
+                    blame_r,
+                    Rounding::same(6.0),
+                    if blame_resp.hovered() {
+                        pal.bg_hover
+                    } else {
+                        pal.bg_rail
+                    },
+                );
+                let clip_b = blame_r.shrink2(Vec2::new(7.0, 0.0));
+                theme::paint_galley_left_centered(
+                    &ui.painter().with_clip_rect(clip_b),
+                    clip_b.left(),
+                    blame_r.center().y,
+                    blame_g,
+                    blame_fg,
+                );
+                let tip = if blame.is_uncommitted {
+                    format!("{}\n{}", blame.author, blame.summary)
+                } else {
+                    format!(
+                        "{} · {} ({})\n{}",
+                        blame.hash, blame.author, blame.relative_time, blame.summary
+                    )
+                };
+                blame_resp.on_hover_text(tip);
+                left_max_x = (blame_r.left() - 10.0).max(bar_r.left());
+            }
+
+            let left_clip = Rect::from_min_max(bar_r.min, Pos2::new(left_max_x, bar_r.bottom()));
+            let painter = ui.painter().with_clip_rect(left_clip);
             let cy = bar_r.center().y;
             let mut x = bar_r.left();
             let sep_color = pal.text_muted.gamma_multiply(0.75);
@@ -2397,63 +2628,88 @@ fn show_breadcrumb_bar(
             theme::paint_galley_left_centered(&painter, x, cy, sg, sep_color);
             x += sw + 6.0;
 
-            if let Some((kind, sym_name)) = enclosing {
-                let (k_fg, k_bg) = symbol_kind_colors(kind, pal);
-                let badge_g = ui.fonts(|f| {
-                    f.layout_no_wrap(kind.badge().to_string(), FontId::monospace(9.5), k_fg)
-                });
-                let sym_g = ui.fonts(|f| {
-                    f.layout_no_wrap(sym_name, FontId::monospace(11.0), k_fg)
-                });
-                let bw = (badge_g.size().x + 8.0).ceil();
-                let pill_w = (bw + 5.0 + sym_g.size().x + 10.0).min((bar_r.right() - x).max(24.0));
-                let pill_r = Rect::from_min_max(
-                    Pos2::new(x - 3.0, bar_r.top() + 3.0),
-                    Pos2::new((x - 3.0 + pill_w).min(bar_r.right()), bar_r.bottom() - 3.0),
-                );
-                let p_resp = ui.interact(
-                    pill_r,
-                    ui.id().with("breadcrumb_symbol_outline_btn"),
-                    Sense::click(),
-                );
-                if p_resp.hovered() {
-                    painter.rect_filled(pill_r, Rounding::same(6.0), pal.bg_hover);
-                }
+            if x + 20.0 < left_max_x {
+                if let Some((kind, sym_name)) = enclosing {
+                    let (k_fg, k_bg) = symbol_kind_colors(kind, pal);
+                    let badge_g = ui.fonts(|f| {
+                        f.layout_no_wrap(kind.badge().to_string(), FontId::monospace(9.5), k_fg)
+                    });
+                    let sym_g = ui.fonts(|f| {
+                        f.layout_no_wrap(sym_name, FontId::monospace(11.0), k_fg)
+                    });
+                    let bw = (badge_g.size().x + 8.0).ceil();
+                    let pill_w =
+                        (bw + 5.0 + sym_g.size().x + 10.0).min((left_max_x - x).max(24.0));
+                    let pill_r = Rect::from_min_max(
+                        Pos2::new(x - 3.0, bar_r.top() + 3.0),
+                        Pos2::new((x - 3.0 + pill_w).min(left_max_x), bar_r.bottom() - 3.0),
+                    );
+                    let p_resp = ui.interact(
+                        pill_r,
+                        ui.id().with("breadcrumb_symbol_outline_btn"),
+                        Sense::click(),
+                    );
+                    if p_resp.hovered() {
+                        painter.rect_filled(pill_r, Rounding::same(6.0), pal.bg_hover);
+                    }
 
-                let br = Rect::from_center_size(Pos2::new(x + bw * 0.5, cy), Vec2::new(bw, 16.0));
-                painter.rect_filled(br, Rounding::same(5.0), k_bg);
-                theme::paint_galley_centered(&painter, br.center(), badge_g, k_fg);
-                theme::paint_galley_left_centered(&painter, br.right() + 5.0, cy, sym_g, k_fg);
+                    let br =
+                        Rect::from_center_size(Pos2::new(x + bw * 0.5, cy), Vec2::new(bw, 16.0));
+                    painter.rect_filled(br, Rounding::same(5.0), k_bg);
+                    theme::paint_galley_centered(&painter, br.center(), badge_g, k_fg);
+                    theme::paint_galley_left_centered(&painter, br.right() + 5.0, cy, sym_g, k_fg);
 
-                if p_resp
-                    .on_hover_text("点击打开文件符号大纲 (Ctrl+Shift+O)")
-                    .clicked()
-                {
-                    open_outline = true;
-                }
-            } else {
-                let outline_g = ui.fonts(|f| {
-                    f.layout_no_wrap("符号大纲 ▾".to_string(), FontId::proportional(10.5), pal.text_muted)
-                });
-                let ow = (outline_g.size().x + 10.0).ceil();
-                let pill_r = Rect::from_min_max(
-                    Pos2::new(x, bar_r.top() + 3.0),
-                    Pos2::new((x + ow).min(bar_r.right()), bar_r.bottom() - 3.0),
-                );
-                let p_resp = ui.interact(
-                    pill_r,
-                    ui.id().with("breadcrumb_symbol_outline_btn"),
-                    Sense::click(),
-                );
-                if p_resp.hovered() {
-                    painter.rect_filled(pill_r, Rounding::same(6.0), pal.bg_hover);
-                }
-                theme::paint_galley_centered(&painter, pill_r.center(), outline_g, pal.text_muted);
-                if p_resp
-                    .on_hover_text("点击打开文件符号大纲 (Ctrl+Shift+O)")
-                    .clicked()
-                {
-                    open_outline = true;
+                    if p_resp
+                        .on_hover_text("点击打开文件符号大纲 (Ctrl+Shift+O)")
+                        .clicked()
+                    {
+                        open_outline = true;
+                    }
+                } else {
+                    let outline_g = ui.fonts(|f| {
+                        f.layout_no_wrap(
+                            "符号大纲".to_string(),
+                            FontId::proportional(10.5),
+                            pal.text_muted,
+                        )
+                    });
+                    let txt_w = outline_g.size().x;
+                    let ow = (txt_w + 22.0).ceil();
+                    let pill_r = Rect::from_min_max(
+                        Pos2::new(x, bar_r.top() + 3.0),
+                        Pos2::new((x + ow).min(left_max_x), bar_r.bottom() - 3.0),
+                    );
+                    let p_resp = ui.interact(
+                        pill_r,
+                        ui.id().with("breadcrumb_symbol_outline_btn"),
+                        Sense::click(),
+                    );
+                    if p_resp.hovered() {
+                        painter.rect_filled(pill_r, Rounding::same(6.0), pal.bg_hover);
+                    }
+                    let fg = if p_resp.hovered() {
+                        pal.accent
+                    } else {
+                        pal.text_muted
+                    };
+                    theme::paint_galley_left_centered(
+                        &painter,
+                        pill_r.left() + 5.0,
+                        cy,
+                        outline_g,
+                        fg,
+                    );
+                    let ch_r = Rect::from_center_size(
+                        Pos2::new(pill_r.left() + 5.0 + txt_w + 8.0, cy),
+                        Vec2::splat(9.0),
+                    );
+                    icons::paint_icon(&painter, ch_r, Icon::ChevronDown, fg);
+                    if p_resp
+                        .on_hover_text("点击打开文件符号大纲 (Ctrl+Shift+O)")
+                        .clicked()
+                    {
+                        open_outline = true;
+                    }
                 }
             }
         });
@@ -3037,12 +3293,26 @@ fn show_diff_view(
         });
 }
 
-fn show_welcome(ui: &mut egui::Ui, pal: &ThemePalette, actions: &mut Vec<CodeViewAction>) {
+fn show_welcome(
+    ui: &mut egui::Ui,
+    recent_folders: &[PathBuf],
+    pal: &ThemePalette,
+    actions: &mut Vec<CodeViewAction>,
+) {
     egui::Frame::none().fill(pal.bg_editor).show(ui, |ui| {
         let avail = ui.available_size();
-        let card_w = 450.0_f32.min(avail.x - 32.0).max(280.0);
-        let top_pad = ((avail.y - 360.0) * 0.40).max(20.0);
+        let card_w = 468.0_f32.min(avail.x - 32.0).max(280.0);
+        let est_card_h = if recent_folders.is_empty() {
+            380.0
+        } else {
+            380.0 + (recent_folders.len().min(4) as f32) * 32.0 + 36.0
+        };
+        let top_pad = ((avail.y - est_card_h) * 0.36).max(16.0);
 
+        ScrollArea::vertical()
+            .id_salt("welcome_screen_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
         ui.vertical_centered(|ui| {
             ui.add_space(top_pad);
 
@@ -3146,6 +3416,109 @@ fn show_welcome(ui: &mut egui::Ui, pal: &ThemePalette, actions: &mut Vec<CodeVie
                                 shortcut_item(ui, "Ctrl+S", "保存文件", pal.accent, pal.accent_soft, pal);
                                 ui.end_row();
                             });
+
+                        if !recent_folders.is_empty() {
+                            ui.add_space(16.0);
+                            let (div_r, _) = ui.allocate_exact_size(
+                                Vec2::new(card_w - 16.0, 1.0),
+                                Sense::hover(),
+                            );
+                            ui.painter().rect_filled(div_r, Rounding::ZERO, pal.border);
+                            ui.add_space(10.0);
+
+                            ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new("最近打开")
+                                        .size(11.5)
+                                        .strong()
+                                        .color(pal.text_muted),
+                                );
+                            });
+                            ui.add_space(4.0);
+
+                            for dir in recent_folders.iter().take(4) {
+                                let name = dir
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .map(ToString::to_string)
+                                    .unwrap_or_else(|| dir.display().to_string());
+                                let parent_str = dir
+                                    .parent()
+                                    .map(|p| p.display().to_string())
+                                    .unwrap_or_default();
+
+                                let (rr, r_resp) = ui.allocate_exact_size(
+                                    Vec2::new(card_w - 12.0, 28.0),
+                                    Sense::click(),
+                                );
+                                ui.painter().rect_filled(
+                                    rr,
+                                    Rounding::same(9.0),
+                                    if r_resp.hovered() {
+                                        pal.bg_hover
+                                    } else {
+                                        pal.bg_rail
+                                    },
+                                );
+                                let ir = Rect::from_center_size(
+                                    Pos2::new(rr.left() + 14.0, rr.center().y),
+                                    Vec2::splat(13.0),
+                                );
+                                icons::paint_icon(ui.painter(), ir, Icon::FolderOpen, pal.folder);
+
+                                let ng = ui.fonts(|f| {
+                                    f.layout_no_wrap(
+                                        name,
+                                        FontId::proportional(12.0),
+                                        if r_resp.hovered() {
+                                            pal.accent
+                                        } else {
+                                            pal.text_primary
+                                        },
+                                    )
+                                });
+                                let nw = ng.size().x;
+                                theme::paint_galley_left_centered(
+                                    ui.painter(),
+                                    rr.left() + 26.0,
+                                    rr.center().y,
+                                    ng,
+                                    if r_resp.hovered() {
+                                        pal.accent
+                                    } else {
+                                        pal.text_primary
+                                    },
+                                );
+                                let px = rr.left() + 26.0 + nw + 10.0;
+                                if !parent_str.is_empty() && px + 24.0 < rr.right() - 8.0 {
+                                    let pg = ui.fonts(|f| {
+                                        f.layout_no_wrap(
+                                            parent_str,
+                                            FontId::monospace(10.5),
+                                            pal.text_muted,
+                                        )
+                                    });
+                                    let clip = Rect::from_min_max(
+                                        Pos2::new(px, rr.top()),
+                                        Pos2::new(rr.right() - 8.0, rr.bottom()),
+                                    );
+                                    theme::paint_galley_left_centered(
+                                        &ui.painter().with_clip_rect(clip),
+                                        px,
+                                        rr.center().y,
+                                        pg,
+                                        pal.text_muted,
+                                    );
+                                }
+                                if r_resp
+                                    .on_hover_text(format!("打开项目: {}", dir.display()))
+                                    .clicked()
+                                {
+                                    actions.push(CodeViewAction::OpenRecentFolder(dir.clone()));
+                                }
+                                ui.add_space(3.0);
+                            }
+                        }
                     });
                 });
 
@@ -3155,6 +3528,8 @@ fn show_welcome(ui: &mut egui::Ui, pal: &ThemePalette, actions: &mut Vec<CodeVie
                 Vec2::new((cr.width() - 48.0).max(20.0), 3.5),
             );
             theme::paint_accent_ribbon_rounded(ui.painter(), ribbon, pal);
+            ui.add_space(16.0);
+        });
         });
     });
 }

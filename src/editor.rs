@@ -974,6 +974,160 @@ impl DocumentTab {
         self.push_undo(previous);
         true
     }
+
+    /// Returns `(start_char_idx, end_char_idx, word)` for the identifier touching `cursor_char_idx`
+    /// (checking `cursor_char_idx`, or `cursor_char_idx - 1` when sitting at the right edge of a word).
+    pub fn word_range_at(content: &str, cursor_char_idx: usize) -> Option<(usize, usize, String)> {
+        let chars: Vec<char> = content.chars().collect();
+        if chars.is_empty() {
+            return None;
+        }
+        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+
+        let probe = if cursor_char_idx < chars.len() && is_word(chars[cursor_char_idx]) {
+            cursor_char_idx
+        } else if cursor_char_idx > 0
+            && cursor_char_idx - 1 < chars.len()
+            && is_word(chars[cursor_char_idx - 1])
+        {
+            cursor_char_idx - 1
+        } else {
+            return None;
+        };
+
+        let mut start = probe;
+        while start > 0 && is_word(chars[start - 1]) {
+            start -= 1;
+        }
+        let mut end = probe + 1;
+        while end < chars.len() && is_word(chars[end]) {
+            end += 1;
+        }
+
+        // Ignore pure numeric literals (e.g. `1234`).
+        if chars[start].is_ascii_digit() {
+            return None;
+        }
+
+        let word: String = chars[start..end].iter().collect();
+        Some((start, end, word))
+    }
+
+    /// Fast single-pass scan returning up to `max_matches` whole-word occurrences of `word`
+    /// as `(start_char_idx, end_char_idx)` pairs.
+    pub fn find_word_occurrences(
+        content: &str,
+        word: &str,
+        max_matches: usize,
+    ) -> Vec<(usize, usize)> {
+        if word.is_empty() || max_matches == 0 || content.is_empty() {
+            return Vec::new();
+        }
+        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+        let word_chars: Vec<char> = word.chars().collect();
+        let wlen = word_chars.len();
+        let mut results = Vec::new();
+
+        let mut char_idx = 0usize;
+        let mut tok_start: Option<usize> = None;
+        let mut tok_buf: Vec<char> = Vec::with_capacity(wlen + 8);
+
+        for ch in content.chars() {
+            if is_word(ch) {
+                if tok_start.is_none() {
+                    tok_start = Some(char_idx);
+                    tok_buf.clear();
+                }
+                if tok_buf.len() <= wlen {
+                    tok_buf.push(ch);
+                }
+            } else if let Some(start) = tok_start.take() {
+                if tok_buf.len() == wlen && tok_buf == word_chars {
+                    results.push((start, char_idx));
+                    if results.len() >= max_matches {
+                        return results;
+                    }
+                }
+                tok_buf.clear();
+            }
+            char_idx += 1;
+        }
+
+        if let Some(start) = tok_start {
+            if tok_buf.len() == wlen && tok_buf == word_chars && results.len() < max_matches {
+                results.push((start, char_idx));
+            }
+        }
+
+        results
+    }
+
+    /// Pure-Rust zero-dependency fallback code formatter:
+    /// - Strips trailing spaces and tabs on every line
+    /// - Converts leading tabs to `tab_size` spaces for Python
+    /// - Collapses runs of > 2 consecutive blank lines into at most 2
+    /// - Ensures a single trailing `\n` for non-empty buffers
+    pub fn basic_format_code(content: &str, is_python: bool, tab_size: usize) -> String {
+        if content.trim().is_empty() {
+            return String::new();
+        }
+
+        let spaces = " ".repeat(tab_size.max(1));
+        let normalized = content.replace("\r\n", "\n");
+        let mut out_lines: Vec<String> = Vec::new();
+        let mut consecutive_blanks = 0usize;
+
+        for raw_line in normalized.split('\n') {
+            let trimmed_end = raw_line.trim_end_matches([' ', '\t']);
+            if trimmed_end.is_empty() {
+                if out_lines.is_empty() {
+                    // Drop leading blank lines cleanly.
+                    continue;
+                }
+                consecutive_blanks += 1;
+                if consecutive_blanks <= 2 {
+                    out_lines.push(String::new());
+                }
+                continue;
+            }
+
+            consecutive_blanks = 0;
+            if is_python && trimmed_end.starts_with([' ', '\t']) {
+                let mut leading_end = 0usize;
+                let mut expanded = String::new();
+                for (b_idx, ch) in trimmed_end.char_indices() {
+                    match ch {
+                        '\t' => {
+                            expanded.push_str(&spaces);
+                            leading_end = b_idx + 1;
+                        }
+                        ' ' => {
+                            expanded.push(' ');
+                            leading_end = b_idx + 1;
+                        }
+                        _ => break,
+                    }
+                }
+                expanded.push_str(&trimmed_end[leading_end..]);
+                out_lines.push(expanded);
+            } else {
+                out_lines.push(trimmed_end.to_string());
+            }
+        }
+
+        // Trim trailing blank lines, then ensure exactly one trailing newline.
+        while out_lines.last().map(|l| l.is_empty()).unwrap_or(false) {
+            out_lines.pop();
+        }
+
+        if out_lines.is_empty() {
+            String::new()
+        } else {
+            let mut result = out_lines.join("\n");
+            result.push('\n');
+            result
+        }
+    }
 }
 
 fn strip_inline_hash_comment(line: &str) -> &str {
@@ -2561,5 +2715,38 @@ mod tests {
         assert!(!doc.trim_trailing_whitespace());
         assert!(doc.undo());
         assert_eq!(doc.content, "    def foo():   \n\treturn 1\t \nplain\n");
+    }
+
+    #[test]
+    fn test_word_range_occurrences_and_basic_format_code() {
+        let code = "alpha = 1\nalpha_beta = alpha + alpha\n# 注释 alpha\n";
+        // Cursor inside first `alpha` (char index 2) and right after it (char index 5).
+        assert_eq!(
+            DocumentTab::word_range_at(code, 2),
+            Some((0, 5, "alpha".to_string()))
+        );
+        assert_eq!(
+            DocumentTab::word_range_at(code, 5),
+            Some((0, 5, "alpha".to_string()))
+        );
+        // Cursor on number `1` returns None.
+        assert_eq!(DocumentTab::word_range_at(code, 8), None);
+
+        // Whole-word occurrences skip `alpha_beta` and match all 4 standalone `alpha` tokens.
+        let occ = DocumentTab::find_word_occurrences(code, "alpha", 100);
+        assert_eq!(occ.len(), 4);
+        assert_eq!(occ[0], (0, 5));
+        let capped = DocumentTab::find_word_occurrences(code, "alpha", 2);
+        assert_eq!(capped.len(), 2);
+
+        // Built-in fallback formatter for Python.
+        let messy_py = "\n\ndef foo():   \n\tx = 1\t \n\n\n\n\treturn x  \n\n";
+        let formatted_py = DocumentTab::basic_format_code(messy_py, true, 4);
+        assert_eq!(formatted_py, "def foo():\n    x = 1\n\n\n    return x\n");
+
+        // Non-Python preserves leading tabs while cleaning trailing whitespace and excessive blanks.
+        let messy_other = "\tline1   \n\n\n\n\tline2\t";
+        let formatted_other = DocumentTab::basic_format_code(messy_other, false, 4);
+        assert_eq!(formatted_other, "\tline1\n\n\n\tline2\n");
     }
 }
